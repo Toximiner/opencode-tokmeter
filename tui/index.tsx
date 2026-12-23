@@ -80,10 +80,25 @@ export default Plugin.define({
     }
 
     function PanelBody(props) {
+      // Esc closes the panel while it is open (the layer is disposed with it).
+      context.keymap.layer(() => ({
+        commands: [
+          {
+            id: "tokmeter.cli.panel.close",
+            title: "Close TokMeter panel",
+            bind: "escape",
+            run: () => props.panel.close(),
+          },
+        ],
+      }));
       return (
-        <text fg={context.theme.text.base}>
-          {buildPanelRows(props.sessionID).join("\n")}
-        </text>
+        <box flexDirection="column" paddingLeft={1} paddingRight={1}>
+          <box flexDirection="row" justifyContent="space-between">
+            <text fg={context.theme.text.base}>⚡ TokMeter</text>
+            <text fg={context.theme.text.base} onMouseDown={() => props.panel.close()}>×</text>
+          </box>
+          <text fg={context.theme.text.base}>{buildPanelRows(props.sessionID).join("\n")}</text>
+        </box>
       );
     }
 
@@ -120,7 +135,7 @@ export default Plugin.define({
           }
         }
       }
-      return ["⚡ TokMeter", ...rows];
+      return rows;
     }
 
     function registerPill() {
@@ -136,7 +151,7 @@ export default Plugin.define({
         append: "session.panel",
         render: (panel) => (
           <Show when={panel.name === PANEL_NAME}>
-            <PanelBody sessionID={panel.sessionID} />
+            <PanelBody sessionID={panel.sessionID} panel={panel} />
           </Show>
         ),
       });
@@ -149,11 +164,18 @@ export default Plugin.define({
       commands: [
         {
           id: "tokmeter.cli.panel",
-          title: "Show token speed and history",
+          title: "Toggle TokMeter panel",
           group: "TokMeter",
           palette: true,
           slash: { name: "tokmeter" },
-          run: () => context.ui.panel.open(PANEL_NAME),
+          run: () => {
+            const current = context.ui.panel.current();
+            if (current && current.name === PANEL_NAME) {
+              context.ui.panel.close();
+            } else {
+              context.ui.panel.open(PANEL_NAME);
+            }
+          },
         },
         {
           id: "tokmeter.cli.toggle",
