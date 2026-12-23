@@ -4,7 +4,7 @@ name = "TokMeter"
 version = "0.1.0"
 contract = "1.22"
 entry = "init.js"
-description = "Live tokens-per-second indicator for OpenCode Desktop: session-header pill and side panel with TTFT and step history"
+description = "Live tokens-per-second indicator for OpenCode Desktop and Terminal: header/footer pill and panel with TTFT and step history"
 
 [[stores]]
 name = "show-titlebar"
