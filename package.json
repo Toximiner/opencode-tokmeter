@@ -1,0 +1,38 @@
+{
+  "name": "opencode-tokmeter",
+  "version": "0.1.0",
+  "description": "Live tokens-per-second indicator for OpenCode Desktop: a session-header pill and a side panel with TTFT and step history",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "opencode-gui",
+    "tokens-per-second",
+    "speed",
+    "monitor"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Toximiner/opencode-tokmeter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Toximiner/opencode-tokmeter/issues"
+  },
+  "homepage": "https://github.com/Toximiner/opencode-tokmeter#readme",
+  "exports": {
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "gui",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check gui/init.js && node --check gui/speed.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "devDependencies": {},
+  "engines": {
+    "node": ">=20"
+  }
+}
