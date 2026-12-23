@@ -1,10 +1,11 @@
 // TokMeter TUI half: a footer status pill with the live tokens-per-second
 // rate plus a /tokmeter session panel (TTFT, session average, finished
-// steps). All tracking logic lives in gui/speed.js (pure, host-free); this
+// steps). Tracking logic lives in tui/speed.mjs (native-ESM twin of
+// gui/speed.js, kept in parity by test/tui-speed.parity.test.js); this
 // file only wires it to server events and OpenTUI slots.
 import { Plugin } from "@opencode/plugin/tui";
-import { For, Show, createSignal } from "solid-js";
-import { createTracker, formatClock } from "../gui/speed.js";
+import { Show } from "solid-js";
+import { createTracker, formatClock } from "./speed.mjs";
 
 const PANEL_NAME = "tokmeter.stats";
 
@@ -12,7 +13,6 @@ export default Plugin.define({
   id: "tokmeter.cli",
   setup(context) {
     const tracker = createTracker();
-    const [tick, bump] = createSignal(0);
     let lastFire = 0;
 
     // Delta events arrive many times a second; coalesce redraws.
@@ -20,7 +20,16 @@ export default Plugin.define({
       const now = Date.now();
       if (!force && now - lastFire < 200) return;
       lastFire = now;
-      bump((n) => n + 1);
+      // The host only re-invokes slot renders on prop changes, not on
+      // plugin signals, so refresh the pill and panel by re-registering.
+      if (offPill) {
+        offPill();
+        offPill = registerPill();
+      }
+      if (offPanel) {
+        offPanel();
+        offPanel = registerPanel();
+      }
     }
 
     const handlers = {
@@ -31,8 +40,16 @@ export default Plugin.define({
       "session.step.ended": (event) => { tracker.onStepEnded(event); fire(true); },
       "session.step.failed": (event) => { tracker.onStepFailed(event); fire(true); },
     };
+    const seen = new Set();
     const offs = Object.entries(handlers).map(([type, fn]) =>
       context.data.on(type, (event) => {
+        // The server replays durable events on subscribe, so each event
+        // can arrive twice; drop repeats by id.
+        if (event && event.id) {
+          if (seen.has(event.id)) return;
+          seen.add(event.id);
+          if (seen.size > 1000) seen.clear();
+        }
         if (!event || !event.data || !event.data.sessionID) return;
         fn(event);
       }),
@@ -43,7 +60,7 @@ export default Plugin.define({
     });
 
     function labelFor(sessionID) {
-      if (!settings().show || !sessionID) return null;
+      if (!settings.show || !sessionID) return null;
       const cur = tracker.current(sessionID);
       if (cur) {
         return cur.tokPerSec !== null
@@ -58,19 +75,21 @@ export default Plugin.define({
     }
 
     function Pill(props) {
-      tick(); // re-render on tracker updates
-      const label = () => labelFor(props.sessionID);
-      return (
-        <Show when={label()}>
-          <text fg={context.theme.text.base}>{label()}</text>
-        </Show>
-      );
+      const sid = props.sessionID ?? props.sessionId;
+      return <text fg={context.theme.text.base}>{labelFor(sid) ?? ""}</text>;
     }
 
     function PanelBody(props) {
-      tick(); // re-render on tracker updates
+      return (
+        <text fg={context.theme.text.base}>
+          {buildPanelRows(props.sessionID).join("\n")}
+        </text>
+      );
+    }
+
+    function buildPanelRows(sessionID) {
       const rows = [];
-      const cur = props.sessionID ? tracker.current(props.sessionID) : null;
+      const cur = sessionID ? tracker.current(sessionID) : null;
       if (cur) {
         rows.push(
           cur.tokPerSec !== null
@@ -82,10 +101,10 @@ export default Plugin.define({
       } else {
         rows.push("Idle — no step is generating.");
       }
-      if (props.sessionID) {
-        const avg = tracker.sessionAverage(props.sessionID);
+      if (sessionID) {
+        const avg = tracker.sessionAverage(sessionID);
         if (avg !== null) rows.push("Session average: " + Math.round(avg) + " tok/s");
-        const hist = tracker.history(props.sessionID);
+        const hist = tracker.history(sessionID);
         if (hist.length > 0) {
           rows.push("");
           rows.push("Finished steps:");
@@ -101,28 +120,28 @@ export default Plugin.define({
           }
         }
       }
-      return (
-        <box paddingLeft={1} paddingRight={1}>
-          <For each={rows}>
-            {(line) => <text fg={context.theme.text.base}>{line}</text>}
-          </For>
-        </box>
-      );
+      return ["⚡ TokMeter", ...rows];
     }
 
-    const offPill = context.ui.slot({
-      append: "prompt.footer.status",
-      render: (props) => <Pill sessionID={props?.sessionID ?? props?.sessionId} />,
-    });
+    function registerPill() {
+      return context.ui.slot({
+        append: "prompt.footer.status",
+        render: (props) => <Pill sessionID={props?.sessionID ?? props?.sessionId} />,
+      });
+    }
+    let offPill = registerPill();
 
-    const offPanel = context.ui.slot({
-      append: "session.panel",
-      render: (panel) => (
-        <Show when={panel.name === PANEL_NAME}>
-          <PanelBody sessionID={panel.sessionID} />
-        </Show>
-      ),
-    });
+    function registerPanel() {
+      return context.ui.slot({
+        append: "session.panel",
+        render: (panel) => (
+          <Show when={panel.name === PANEL_NAME}>
+            <PanelBody sessionID={panel.sessionID} />
+          </Show>
+        ),
+      });
+    }
+    let offPanel = registerPanel();
 
     context.keymap.layer(() => ({
       mode: "global",
@@ -144,6 +163,7 @@ export default Plugin.define({
           run: () => updateSettings((draft) => { draft.show = !draft.show; }),
         },
       ],
+      bindings: ["tokmeter.cli.panel", "tokmeter.cli.toggle"],
     }));
 
     return () => {
