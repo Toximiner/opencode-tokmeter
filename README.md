@@ -1,11 +1,20 @@
 # TokMeter — `opencode-tokmeter`
 
-Live **tokens per second** indicator for OpenCode Desktop (GUI plugin, variant D).
+Live **tokens per second** indicator for OpenCode Desktop and Terminal.
+
+Desktop (GUI):
 
 - A pill in the session header, before the usage numbers: `⚡ 42 tok/s` while a model is generating.
 - A side panel (click the pill, or `/tokmeter`) with TTFT, the current step,
   a history sparkline and finished steps with exact rates.
 - A setting in Settings › Plugins to hide the session-header pill.
+
+Terminal (TUI):
+
+- The same `⚡ 42 tok/s` pill in the prompt footer status row.
+- `/tokmeter` opens a session panel with TTFT, the live estimate, the
+  session average and finished steps with timestamps.
+- Toggle the pill from the command palette (`TokMeter: Toggle footer speed pill`).
 
 No privileged capabilities: the plugin only reads server events.
 
@@ -69,8 +78,10 @@ npm run check   # syntax-check gui/init.js and gui/speed.js
 npm test        # unit tests for gui/speed.js + a smoke test of gui/init.js
 ```
 
-`gui/speed.js` is pure, host-free logic; `gui/init.js` is a CommonJS
-window half (`plugin.defineWindow`) that only wires it to `Server.OnEvent`.
+`gui/speed.js` is pure, host-free logic shared by both halves;
+`gui/init.js` is the CommonJS Desktop half (`plugin.defineWindow`) and
+`tui/index.tsx` is the Solid/OpenTUI terminal half. Each only wires the
+tracker to its host's event stream.
 
 ## Release flow
 

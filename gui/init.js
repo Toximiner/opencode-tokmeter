@@ -60,8 +60,16 @@ module.exports = plugin.defineWindow((ctx) => {
     'session.step.ended': (event) => { tracker.onStepEnded(event); fire(true); },
     'session.step.failed': (event) => { tracker.onStepFailed(event); fire(true); },
   };
+  // Events can be delivered twice (e.g. after a re-subscribe); drop
+  // repeats by event id when the host provides one.
+  const seenEventIds = new Set();
   for (const [type, handler] of Object.entries(handlers)) {
     Server.OnEvent(type, { allServers: true }).Connect((event) => {
+      if (event && event.id) {
+        if (seenEventIds.has(event.id)) return;
+        seenEventIds.add(event.id);
+        if (seenEventIds.size > 1000) seenEventIds.clear();
+      }
       lastEventType = event && event.type;
       eventCount += 1;
       const data = event && event.data;
