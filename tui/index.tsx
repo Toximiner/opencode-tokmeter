@@ -5,9 +5,23 @@
 // file only wires it to server events and OpenTUI slots.
 import { Plugin } from "@opencode/plugin/tui";
 import { Show } from "solid-js";
-import { createTracker, formatClock, formatTokens } from "./speed.mjs";
+import {
+  createTracker,
+  formatClock,
+  formatTokens,
+  formatStepCells,
+  formatModelCells,
+  shortModel,
+} from "./speed.mjs";
 
 const PANEL_NAME = "tokmeter.stats";
+// The panel prints a fixed number of rows (see buildPanelRows): a list that
+// grows mid-session would shift everything under it in a terminal viewport.
+const MODEL_SLOTS = 3;
+const STEP_SLOTS = 8;
+const KV_LABEL = 16;
+const KV_VALUE = 15;
+const AGENT_WIDTH = 8;
 
 export default Plugin.define({
   id: "tokmeter.cli",
@@ -57,7 +71,7 @@ export default Plugin.define({
     );
 
     const [settings, updateSettings] = context.storage.store("settings", {
-      initial: { show: true },
+      initial: { show: true, substeps: true },
     });
 
     function labelFor(sessionID) {
@@ -103,55 +117,105 @@ export default Plugin.define({
       );
     }
 
+    function kvLine(label, value) {
+      return "  " + label.padEnd(KV_LABEL) + String(value).padStart(KV_VALUE);
+    }
+
+    // Fixed row count: the headline, six key/value rows, the per-model split
+    // and the step list always print the same number of lines, filled with '·'
+    // where there is no data yet, so nothing shifts as a session progresses.
     function buildPanelRows(sessionID) {
       const rows = [];
+      const family = settings.substeps !== false;
       const cur = sessionID ? tracker.current(sessionID) : null;
-      if (cur) {
+      const last = sessionID ? tracker.last(sessionID) : null;
+      const hist = tracker.history(sessionID, { family }).filter((h) => h.tokPerSec !== null);
+      const avg = tracker.sessionAverage(sessionID, { family });
+
+      const speed = cur
+        ? cur.tokPerSec !== null
+          ? Math.round(cur.tokPerSec)
+          : null
+        : last && last.tokPerSec !== null
+          ? Math.round(last.tokPerSec)
+          : null;
+      const badge = cur
+        ? cur.tokPerSec !== null
+          ? "live (estimate from streamed text)"
+          : "waiting for the first token"
+        : speed !== null
+          ? "last step"
+          : "idle";
+      rows.push("  " + (speed === null ? "—" : String(speed)).padStart(5) + " tok/s  " + badge);
+
+      const step = cur || last;
+      const seconds = (ms) => (ms / 1000).toFixed(2) + " s";
+      rows.push(kvLine("Model", shortModel((step && step.model) || "", 22) || "—"));
+      rows.push(
+        kvLine(
+          "TTFT",
+          step && step.ttftMs !== null && step.ttftMs !== undefined ? seconds(step.ttftMs) : "—",
+        ),
+      );
+      rows.push(
+        kvLine(
+          cur ? "Elapsed" : "Generation time",
+          cur ? seconds(cur.elapsedMs) : last ? seconds(last.durationMs) : "—",
+        ),
+      );
+      rows.push(
+        kvLine(
+          "Output tokens",
+          cur
+            ? "~" + formatTokens(Math.round(cur.chars / tracker.charsPerToken))
+            : last
+              ? formatTokens(last.tokens)
+              : "—",
+        ),
+      );
+      rows.push(
+        kvLine("Streamed chars", cur ? formatTokens(cur.chars) : last ? formatTokens(last.chars) : "—"),
+      );
+      rows.push(kvLine("Session average", avg === null ? "—" : Math.round(avg) + " tok/s"));
+
+      rows.push("");
+      rows.push("  By model · tok/s · out · in/cache · steps/sub · share");
+      const byModel = tracker.byModel(sessionID).filter((r) => r.tokens > 0);
+      for (let i = 0; i < Math.max(MODEL_SLOTS, byModel.length); i += 1) {
+        const r = byModel[i];
         rows.push(
-          cur.tokPerSec !== null
-            ? "Live: " + Math.round(cur.tokPerSec) + " tok/s (estimate from streamed text)"
-            : "Waiting for the first token...",
+          r
+            ? "  " +
+                shortModel(r.model, 12).padEnd(12) +
+                " " +
+                (r.agents.join(",") || "—").slice(0, AGENT_WIDTH).padEnd(AGENT_WIDTH) +
+                " " +
+                formatModelCells(r)
+            : "  ·",
         );
-        if (cur.ttftMs !== null) rows.push("TTFT: " + (cur.ttftMs / 1000).toFixed(2) + " s");
-        if (cur.model) rows.push("Model: " + cur.model);
-      } else {
-        rows.push("Idle — no step is generating.");
       }
-      if (sessionID) {
-        const avg = tracker.sessionAverage(sessionID);
-        if (avg !== null) rows.push("Session average: " + Math.round(avg) + " tok/s");
-        const byModel = tracker.byModel(sessionID).filter((r) => r.tokens > 0);
-        if (byModel.length > 0) {
-          rows.push("");
-          rows.push("By model (this session + subagents):");
-          for (const r of byModel) {
-            rows.push(
-              "  " + r.model + (r.agents.length ? " [" + r.agents.join(",") + "]" : "") +
-                (r.tokPerSec !== null ? "  " + Math.round(r.tokPerSec) + " tok/s" : "") +
-                "  " + formatTokens(r.tokens) + " out" +
-                "  " + formatTokens(r.input) + " in" +
-                (r.cacheRead > 0 ? " (" + formatTokens(r.cacheRead) + " cache)" : "") +
-                "  " + r.steps + " steps" +
-                (r.subagentSteps ? " (" + r.subagentSteps + " sub)" : "") +
-                "  " + Math.round(r.sharePct) + "%",
-            );
-          }
-        }
-        const hist = tracker.history(sessionID);
-        if (hist.length > 0) {
-          rows.push("");
-          rows.push("Finished steps:");
-          for (const h of hist.slice(-10).reverse()) {
-            rows.push(
-              "#" + (hist.indexOf(h) + 1) +
-                " " + formatClock(h.at) +
-                (h.model ? " " + h.model : "") +
-                " " + Math.round(h.tokPerSec) + " tok/s" +
-                " " + h.tokens + " tokens" +
-                (h.ttftMs !== null ? " TTFT " + (h.ttftMs / 1000).toFixed(1) + "s" : ""),
-            );
-          }
-        }
+
+      rows.push("");
+      rows.push("  Finished steps" + (family ? " (incl. subagents)" : ""));
+      rows.push("  TTFT in seconds · * marks a step from a subagent session");
+      const recent = hist.slice(-STEP_SLOTS).reverse();
+      for (let i = 0; i < STEP_SLOTS; i += 1) {
+        const h = recent[i];
+        rows.push(
+          h
+            ? "  #" +
+                String(h.seq).padStart(3) +
+                " " +
+                formatClock(h.at) +
+                " " +
+                shortModel(h.model, 12).padEnd(12) +
+                " " +
+                (h.agent || "—").slice(0, AGENT_WIDTH).padEnd(AGENT_WIDTH) +
+                " " +
+                formatStepCells(h) +
+                (h.sessionID === sessionID ? "" : " *")
+            : "  ·",
+        );
       }
       return rows;
     }
@@ -202,8 +266,15 @@ export default Plugin.define({
           palette: true,
           run: () => updateSettings((draft) => { draft.show = !draft.show; }),
         },
+        {
+          id: "tokmeter.cli.substeps",
+          title: "Toggle subagent steps in the TokMeter panel",
+          group: "TokMeter",
+          palette: true,
+          run: () => updateSettings((draft) => { draft.substeps = draft.substeps === false; }),
+        },
       ],
-      bindings: ["tokmeter.cli.panel", "tokmeter.cli.toggle"],
+      bindings: ["tokmeter.cli.panel", "tokmeter.cli.toggle", "tokmeter.cli.substeps"],
     }));
 
     return () => {

@@ -56,7 +56,7 @@ test('init registers header slot, panel, command and setting', () => {
   defineWindowFn(ctx);
 
   const kinds = contributions.map(([k]) => k).sort();
-  assert.deepEqual(kinds, ['command', 'panel', 'setting', 'slot']);
+  assert.deepEqual(kinds, ['command', 'panel', 'setting', 'setting', 'slot']);
   assert.deepEqual(
     eventHandlers.map((h) => h.prefix).sort(),
     [
@@ -71,8 +71,11 @@ test('init registers header slot, panel, command and setting', () => {
   );
 
   // Host rejects a sequence here (SettingSpec.keywords is a string).
-  const setting = contributions.find(([k]) => k === 'setting')[1];
-  assert.equal(typeof setting.keywords, 'string');
+  const settings = contributions.filter(([k]) => k === 'setting').map(([, s]) => s);
+  assert.deepEqual(settings.map((s) => s.id), ['show-titlebar', 'show-subagent-steps']);
+  for (const spec of settings) {
+    assert.equal(typeof spec.keywords, 'string', spec.id + ': keywords must be a string');
+  }
 
   // Titlebar items render icon-only in the host, so the rate lives in a
   // session.header slot with real text, before the usage numbers.
@@ -80,6 +83,15 @@ test('init registers header slot, panel, command and setting', () => {
   assert.equal(slot.at, 'session.header');
   const view = { Memo: (_k, _v, build) => build(), Handler: (cb) => cb };
   assert.equal(slot.render(view, { sessionId: 's1' }).props.text, '⚡ — tok/s', 'idle: placeholder pill');
+
+  // Panel renders without throwing, and keeps one skeleton in every state:
+  // sections that appear or grow mid-session used to push the rows below them
+  // down twice per step (headline block and key/value rows changed shape).
+  const panel = contributions.find(([k]) => k === 'panel')[1];
+  const renderPanel = () => panel.render(view, { sessionId: 's1' });
+
+  const idleTree = renderPanel();
+  assert.equal(idleTree.__node, 'col', 'panel renders while nothing ran yet');
 
   // Simulate a step: started -> first token -> streamed text.
   const fire = (type, data) => {
@@ -97,6 +109,7 @@ test('init registers header slot, panel, command and setting', () => {
   const live = slot.render(view, { sessionId: 's1' });
   assert.ok(live, 'pill appears while generating');
   assert.match(live.props.text, /tok\/s/);
+  const liveTree = renderPanel();
 
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5); // a real step takes > 0 ms
   fire('session.step.ended', {
@@ -106,9 +119,39 @@ test('init registers header slot, panel, command and setting', () => {
   const last = slot.render(view, { sessionId: 's1' });
   assert.ok(last, 'last step stays visible briefly');
   assert.match(last.props.text, /^\S+ \d+ tok\/s$/);
+  const endedTree = renderPanel();
 
-  // Panel renders without throwing.
-  const panel = contributions.find(([k]) => k === 'panel')[1];
-  const tree = panel.render(view, { sessionId: 's1' });
-  assert.equal(tree.__node, 'col');
+  const trees = [idleTree, liveTree, endedTree];
+  for (const tree of trees) {
+    // title, headline, key/value rows, By model, Finished steps, History.
+    assert.equal(tree.children.length, 6, 'panel section count is fixed');
+    assert.equal(tree.children[2].children.length, 6, 'the same six rows in every state');
+    assert.ok(texts(tree.children[tree.children.length - 1])[0].startsWith('History'),
+      'History is the bottom section, so its sparkline cannot move anything');
+  }
+  assert.equal(new Set(trees.map((t) => t.children.length)).size, 1);
+  assert.equal(sectionRows(endedTree, 'By model').length, 3, 'By model always shows its slots');
+  assert.equal(sectionRows(endedTree, 'Finished steps').length, 8, 'step list always shows its slots');
+  assert.equal(sectionRows(idleTree, 'Finished steps').length, 8, 'empty slots before the first step');
+  assert.ok(texts(endedTree).some((t) => t.includes('claude-sonnet')), 'the step row names its model');
 });
+
+// Collects every text node value in a rendered subtree.
+function texts(node, out = []) {
+  if (!node) return out;
+  if (typeof node.props === 'string') out.push(node.props);
+  else if (node.props && typeof node.props.text === 'string') out.push(node.props.text);
+  if (Array.isArray(node.children)) {
+    for (const child of node.children) texts(child, out);
+  }
+  return out;
+}
+
+// Rows of a titled panel section, matched by its heading text.
+function sectionRows(tree, title) {
+  const section = tree.children.find((node) => texts(node)[0].startsWith(title));
+  assert.ok(section, 'no ' + title + ' section');
+  const rows = section.children.find((node) => node.__node === 'col');
+  assert.ok(rows, 'no rows in ' + title);
+  return rows.children;
+}
