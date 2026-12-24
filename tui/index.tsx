@@ -5,7 +5,7 @@
 // file only wires it to server events and OpenTUI slots.
 import { Plugin } from "@opencode/plugin/tui";
 import { Show } from "solid-js";
-import { createTracker, formatClock } from "./speed.mjs";
+import { createTracker, formatClock, formatTokens } from "./speed.mjs";
 
 const PANEL_NAME = "tokmeter.stats";
 
@@ -33,6 +33,7 @@ export default Plugin.define({
     }
 
     const handlers = {
+      "session.created": (event) => { tracker.onSessionCreated(event); fire(true); },
       "session.step.started": (event) => { tracker.onStepStarted(event); fire(true); },
       "session.step.first-token": (event) => { tracker.onFirstToken(event); fire(true); },
       "session.text.delta": (event) => { tracker.onDelta(event); fire(false); },
@@ -119,6 +120,23 @@ export default Plugin.define({
       if (sessionID) {
         const avg = tracker.sessionAverage(sessionID);
         if (avg !== null) rows.push("Session average: " + Math.round(avg) + " tok/s");
+        const byModel = tracker.byModel(sessionID).filter((r) => r.tokens > 0);
+        if (byModel.length > 0) {
+          rows.push("");
+          rows.push("By model (this session + subagents):");
+          for (const r of byModel) {
+            rows.push(
+              "  " + r.model + (r.agents.length ? " [" + r.agents.join(",") + "]" : "") +
+                (r.tokPerSec !== null ? "  " + Math.round(r.tokPerSec) + " tok/s" : "") +
+                "  " + formatTokens(r.tokens) + " out" +
+                "  " + formatTokens(r.input) + " in" +
+                (r.cacheRead > 0 ? " (" + formatTokens(r.cacheRead) + " cache)" : "") +
+                "  " + r.steps + " steps" +
+                (r.subagentSteps ? " (" + r.subagentSteps + " sub)" : "") +
+                "  " + Math.round(r.sharePct) + "%",
+            );
+          }
+        }
         const hist = tracker.history(sessionID);
         if (hist.length > 0) {
           rows.push("");
