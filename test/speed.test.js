@@ -7,10 +7,13 @@ const {
   formatClock,
   formatTokens,
   shortModel,
+  shortSession,
   formatStepCells,
   formatModelCells,
   formatContextCells,
   formatDelegationCells,
+  formatDailyCells,
+  formatSessionCells,
 } = require('../gui/speed.js');
 
 function stepStarted(sessionID = 's1', messageID = 'm1', started = 1000) {
@@ -277,12 +280,106 @@ test('context and delegation cells keep a constant width', () => {
   assert.equal(formatDelegationCells(null), formatDelegationCells({ sessions: 0, steps: 0, tokens: 0, input: 0 }));
 });
 
+test('day totals cover every session and outlive the process', () => {
+  const t = createTracker();
+  const base = Date.now() - 60000; // a minute ago, i.e. today
+  t.onStepStarted(agentStep('s1', 'm1', 'flash', 'local-qwen-flash', 'build'), base);
+  t.onFirstToken(firstToken('s1', 'm1'), base);
+  t.onStepEnded(ended({ input: 1000, output: 300, reasoning: 100, cache: { read: 20000, write: 5 } }, 's1', 'm1'), base + 1000);
+
+  t.onSessionCreated({ data: { sessionID: 's2', parentID: 's1', agent: 'coder' } }, base + 1100);
+  t.onStepStarted(agentStep('s2', 'm2', 'muse', 'local-qwen', 'coder', base + 1200), base + 1200);
+  t.onFirstToken(firstToken('s2', 'm2'), base + 1200);
+  t.onStepEnded(ended({ input: 2000, output: 100, reasoning: 50, cache: { read: 1000, write: 0 } }, 's2', 'm2'), base + 2200);
+
+  const day = t.today(base + 3000);
+  assert.equal(day.steps, 2);
+  assert.equal(day.tokens, 550, 'the day counts subagent work too');
+  assert.equal(day.reasoning, 150);
+  assert.equal(day.input, 3000);
+  assert.equal(day.cacheRead, 21000);
+  assert.deepEqual(
+    Object.keys(day).sort(),
+    ['cacheRead', 'date', 'input', 'reasoning', 'steps', 'tokens'],
+    'one row of totals per day: the panel has no per-model day split',
+  );
+
+  // A restart: the host hands back the persisted snapshot, a fresh tracker
+  // picks up where the old one stopped.
+  const snapshot = JSON.parse(JSON.stringify(t.dailyTotals()));
+  const revived = createTracker();
+  revived.seedDaily(snapshot);
+  assert.equal(revived.today(base + 3000).tokens, 550);
+  assert.equal(revived.today(base + 3000).steps, 2);
+
+  // Live counts win over a stale copy on disk, and junk seeds are ignored.
+  const key = Object.keys(snapshot)[0];
+  revived.seedDaily({ [key]: { steps: 99, tokens: 99, models: { muse: { steps: 9 } } } });
+  assert.equal(revived.today(base + 3000).steps, 2, 'a day being tracked is never overwritten');
+  assert.equal('models' in revived.dailyTotals()[key], false, 'an old per-model map is not carried');
+  revived.seedDaily(null);
+  revived.seedDaily({ '1999-01-01': null, '2000-01-01': 'nope' });
+  assert.deepEqual(Object.keys(revived.dailyTotals()), [key], 'nothing malformed gets in');
+
+  t.resetAll();
+  assert.equal(t.today(base + 3000), null);
+  assert.deepEqual(t.dailyTotals(), {});
+  assert.deepEqual(t.byModel('s1'), [], 'reset clears the live counters as well');
+  assert.equal(t.topSessions().length, 0);
+});
+
+test('topSessions ranks sessions by what they generated', () => {
+  const t = createTracker();
+  const run = (sessionID, model, providerID, agent, out) => {
+    const id = sessionID + '-' + out;
+    t.onStepStarted(agentStep(sessionID, id, model, providerID, agent), 1000);
+    t.onFirstToken(firstToken(sessionID, id), 1000);
+    t.onStepEnded(ended({ input: 10, output: out, reasoning: 0, cache: { read: 0, write: 0 } }, sessionID, id), 2000);
+  };
+  run('s1', 'flash', 'local-qwen-flash', 'build', 500);
+  run('s2', 'muse', 'local-qwen', 'coder', 300);
+  run('s3', 'muse', 'local-qwen', 'coder', 200);
+  t.onStepStarted(agentStep('s4', 'dead', 'flash', 'local-qwen-flash', 'build'), 1000);
+  t.onStepFailed({ data: { sessionID: 's4', assistantMessageID: 'dead' } }, 1500);
+
+  const top = t.topSessions(2);
+  assert.deepEqual(top.map((r) => r.sessionID), ['s1', 's2'], 'ranked by generated tokens');
+  assert.equal(top[0].agent, 'build');
+  assert.equal(top[0].model, 'flash');
+  assert.equal(top[0].sharePct, 50, 'of the 1000 tokens measured, s1 did 500');
+  assert.equal(top[1].sharePct, 30);
+  assert.equal(t.topSessions(10).length, 3, 'a failed step leaves no session behind');
+  assert.deepEqual(t.topSessions(0), []);
+});
+
+test('day and session cells keep a constant width', () => {
+  assert.equal(formatDailyCells(null), '  0 st      0 gen      0 in      0c');
+  assert.equal(
+    formatDailyCells({ steps: 1, tokens: 12, input: 0, cacheRead: 0 }).length,
+    formatDailyCells({ steps: 999, tokens: 2500000, input: 4164424, cacheRead: 12000000 }).length,
+  );
+  assert.equal(formatSessionCells(null), '     0 gen    0 st    0%');
+  assert.equal(
+    formatSessionCells({ tokens: 12, steps: 1, sharePct: 0 }).length,
+    formatSessionCells({ tokens: 2500000, steps: 999, sharePct: 100 }).length,
+  );
+});
+
 test('shortModel clips long ids without touching short ones', () => {
   assert.equal(shortModel('qwen3.8-flash-next-nvfp4'), 'qwen3.8-fla…');
   assert.equal(shortModel('muse'), 'muse');
   assert.equal(shortModel(''), '');
   assert.equal(shortModel(undefined), '');
   assert.equal(shortModel('1234567890', 5).length, 5, 'never exceeds the requested width');
+});
+
+test('shortSession keeps the id tail the session list shows', () => {
+  assert.equal(shortSession('ses_abc123def456'), '…ef456');
+  assert.equal(shortSession('ses_abc123def456', 8), '…3def456');
+  assert.equal(shortSession('short'), 'short');
+  assert.equal(shortSession('').length, 0);
+  assert.equal(shortSession(undefined), '');
+  assert.ok(shortSession('ses_abc123def456', 5).length <= 5, 'never exceeds the requested width');
 });
 
 test('row cells keep a constant width so digits line up in columns', () => {

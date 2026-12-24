@@ -74,7 +74,28 @@ async function runScenario(mod) {
     contextCellsEmpty: mod.formatContextCells(null),
     delegationCells: mod.formatDelegationCells(tracker.delegation('s1')),
     delegationCellsEmpty: mod.formatDelegationCells(null),
+    today: tracker.today(ended.at),
+    dailyTotals: tracker.dailyTotals(),
+    // A restart is modelled by a second tracker seeded from the snapshot.
+    revived: (() => {
+      const revived = mod.createTracker();
+      revived.seedDaily(tracker.dailyTotals());
+      return revived.today(ended.at);
+    })(),
+    revivedIgnoresJunk: (() => {
+      const revived = mod.createTracker();
+      revived.seedDaily({ '1970-01-01': 'nonsense', 'not-a-date': { steps: 5 } });
+      return revived.dailyTotals();
+    })(),
+    topSessions: tracker.topSessions(3),
+    topSessionsEmpty: tracker.topSessions(0),
+    dailyCells: mod.formatDailyCells(tracker.today(ended.at)),
+    dailyCellsEmpty: mod.formatDailyCells(null),
+    sessionCells: mod.formatSessionCells(tracker.topSessions(3)[0]),
+    sessionCellsEmpty: mod.formatSessionCells(null),
+    sessionIdClipped: mod.shortSession('ses_abc123def456'),
     warnThreshold: mod.CONTEXT_WARN_TOKENS,
+    dayCap: mod.MAX_DAYS,
     charsPerToken: tracker.charsPerToken,
     currentAfterEnd: tracker.current('s1', 3100),
     clock: mod.formatClock(new Date(2026, 11, 23, 9, 5, 3).getTime()),

@@ -7,16 +7,17 @@ Desktop (GUI):
 - A pill in the session header, before the usage numbers: `⚡ 42 tok/s` while a model is generating.
 - A side panel (click the pill, or `/tokmeter`) with TTFT, the current step,
   a per-model split, a history sparkline and finished steps with exact rates.
-- Settings in Settings › Plugins: hide the session-header pill, and mix the
-  steps of subagent sessions into the step list (on by default).
+- Settings in Settings › Plugins: hide the session-header pill, mix the steps of
+  subagent sessions into the step list (on by default), and reset the counters.
 
 Terminal (TUI):
 
 - The same `⚡ 42 tok/s` pill in the prompt footer status row.
 - `/tokmeter` opens a session panel with TTFT, the live estimate, the
   session average, the per-model split and finished steps with timestamps.
-- Toggle the pill or the subagent steps from the command palette
-  (`TokMeter: Toggle footer speed pill`, `TokMeter: Toggle subagent steps`).
+- Toggle the pill or the subagent steps, and reset the counters, from the
+  command palette (`TokMeter: Toggle footer speed pill`,
+  `TokMeter: Toggle subagent steps`, `TokMeter: Reset TokMeter counters`).
 
 No privileged capabilities: the plugin only reads server events.
 
@@ -91,6 +92,31 @@ The panel labels the live number as an estimate; history values are exact.
   input is a pure overhead of moving the task. On a real measured fix it was
   `1 sess 7 st 1.7k gen 16k in` — which is why handing over a ten-line edit
   rarely pays off, while a self-contained multi-file task does.
+- **Today (all)** is every step this host has finished today: steps, generated,
+  input and cache reads. It is the one number the plugin keeps on disk, so a
+  restart does not blank the day.
+- **Busiest sessions · this run** ranks the sessions this host has seen, so a
+  long day can be read without opening `/sessions`. The id is shown by its tail,
+  the same tail the session list shows.
+
+## What survives a restart, and what is scoped where
+
+Everything in the panel is a live view of the current session, with two
+exceptions: `Busiest sessions · this run` covers every session this host has
+seen since it started, and `Today (all)` covers the whole day — across sessions
+**and** projects, because the Desktop half subscribes to events from all
+connected servers. Both are honest about it in their own legend line.
+
+The day totals are persisted: Desktop stores them with the app (the
+`daily-totals` store), the terminal in its plugin storage, and a tracker that
+has already counted a day never lets an older copy on disk overwrite it. Only
+the last `MAX_DAYS` (60) days are kept.
+
+If the laptop sleeps across midnight, the day bucket can straddle two dates —
+that is what the reset control is for: `Reset TokMeter counters` in Desktop
+settings, or `TokMeter: Reset TokMeter counters` in the terminal palette. It
+clears the step list, the per-model split, the busiest list, the day totals and
+the step numbering; the toggles stay as they are.
 
 ## Install
 
@@ -147,6 +173,9 @@ tracker to its host's event stream.
 The TUI host cannot load CommonJS, so `tui/speed.mjs` is a generated ESM twin of
 `gui/speed.js` — edit the Desktop file, then run `npm run sync:tui`;
 `test/tui-speed.parity.test.js` fails if the two drift apart.
+
+Anything passed to the Desktop `Store.Value()` must also be declared as a
+`[[stores]]` entry in `gui/plugin.toml`, or the host keeps it in memory only.
 
 ## Release flow
 

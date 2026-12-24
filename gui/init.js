@@ -14,7 +14,10 @@ const {
   formatModelCells,
   formatContextCells,
   formatDelegationCells,
+  formatDailyCells,
+  formatSessionCells,
   shortModel,
+  shortSession,
 } = require('./speed.js');
 
 // The panel renders a fixed skeleton: these are the row slots that always
@@ -33,6 +36,11 @@ module.exports = plugin.defineWindow((ctx) => {
   const showSubagentSteps = Store.Value('show-subagent-steps', true);
   const changed = ctx.CreateSignal();
   const tracker = createTracker();
+  // Day totals are the plugin's only persisted numbers: seed them at startup
+  // and write them back after every finished step, so 'what did today cost'
+  // survives a host restart. Declared under [[stores]] in gui/plugin.toml.
+  const dailyStore = Store.Value('daily-totals', {});
+  tracker.seedDaily(dailyStore.Get());
   let lastFire = 0;
   let lastEventType = null;
   let eventCount = 0;
@@ -74,7 +82,11 @@ module.exports = plugin.defineWindow((ctx) => {
     'session.step.first-token': (event) => { tracker.onFirstToken(event); fire(true); },
     'session.text.delta': (event) => { tracker.onDelta(event); fire(false); },
     'session.reasoning.delta': (event) => { tracker.onDelta(event); fire(false); },
-    'session.step.ended': (event) => { tracker.onStepEnded(event); fire(true); },
+    'session.step.ended': (event) => {
+      // Persisted: the day totals are the one thing a restart should not lose.
+      if (tracker.onStepEnded(event)) dailyStore.Set(tracker.dailyTotals());
+      fire(true);
+    },
     'session.step.failed': (event) => { tracker.onStepFailed(event); fire(true); },
   };
   // Events can be delivered twice (e.g. after a re-subscribe); drop
@@ -241,6 +253,7 @@ module.exports = plugin.defineWindow((ctx) => {
       // disappearing.
       const step = cur || last;
       const delegated = tracker.delegation(props.sessionId);
+      const todayRow = tracker.today();
       const fmtSeconds = (ms) => (ms / 1000).toFixed(2) + ' s';
       children.push(
         ui.col({ w: 'full', gap: 4 }, [
@@ -273,6 +286,7 @@ module.exports = plugin.defineWindow((ctx) => {
           kvRow('Context carried', formatContextCells(last)),
           kvRow('Session average', avg === null ? '—' : Math.round(avg) + ' tok/s'),
           kvRow('Delegated', formatDelegationCells(delegated)),
+          kvRow('Today (all)', formatDailyCells(todayRow)),
           ui.text(
             'Generated = text + reasoning · reasoning is exact from the last finished step · Context = input + cache handed to the model, ! at 300k or more',
             { size: 11, color: 'text-weak' },
@@ -299,6 +313,26 @@ module.exports = plugin.defineWindow((ctx) => {
             color: 'text-weak',
           }),
           ui.col({ w: 'full', gap: 2 }, modelRows),
+        ]),
+      );
+
+      // Which sessions spent the tokens during this run: the totals are kept
+      // per session anyway, so a busy day can be read without opening /sessions.
+      const busiestRows = tracker.topSessions(MODEL_SLOTS).map((r) =>
+        kvRow(
+          shortSession(r.sessionID) +
+            (r.agent ? ' [' + r.agent + ']' : '') +
+            ' ' +
+            shortModel(r.model, 12),
+          formatSessionCells(r),
+        ),
+      );
+      while (busiestRows.length < MODEL_SLOTS) busiestRows.push(slotRow());
+      children.push(
+        ui.col({ w: 'full', gap: 4 }, [
+          ui.text('Busiest sessions · this run', { size: 13, weight: 'semibold' }),
+          ui.text('gen · steps · share of this run', { size: 11, color: 'text-weak' }),
+          ui.col({ w: 'full', gap: 2 }, busiestRows),
         ]),
       );
 
@@ -389,6 +423,26 @@ module.exports = plugin.defineWindow((ctx) => {
         checked: showSubagentSteps.Get(),
         onChange: view.Handler((ev) => {
           showSubagentSteps.Set(!!ev.checked);
+          changed.Fire();
+        }),
+      }),
+  });
+
+  // A reset belongs in Settings rather than as a slash command: the plugin's
+  // slash API is documented for a bare `/name`, with no argument parsing.
+  ctx.AddSetting({
+    id: 'reset-counters',
+    title: 'Reset TokMeter counters',
+    description:
+      'Forget the step history, the per-model split, the busiest-session list and the day totals, then count ' +
+      'from zero. Settings stay as they are. Useful when the host was asleep across midnight.',
+    keywords: 'reset counters day totals clear',
+    render: (view) =>
+      ui.button({
+        text: 'Reset counters',
+        onPress: view.Handler(() => {
+          tracker.resetAll();
+          dailyStore.Set({});
           changed.Fire();
         }),
       }),
