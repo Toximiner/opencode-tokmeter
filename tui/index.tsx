@@ -11,6 +11,8 @@ import {
   formatTokens,
   formatStepCells,
   formatModelCells,
+  formatContextCells,
+  formatDelegationCells,
   shortModel,
 } from "./speed.mjs";
 
@@ -165,7 +167,7 @@ export default Plugin.define({
       );
       rows.push(
         kvLine(
-          "Output tokens",
+          "Generated tokens",
           cur
             ? "~" + formatTokens(Math.round(cur.chars / tracker.charsPerToken))
             : last
@@ -174,12 +176,22 @@ export default Plugin.define({
         ),
       );
       rows.push(
+        kvLine("Reasoning tokens", last ? formatTokens(last.reasoning) : "—"),
+      );
+      rows.push(
         kvLine("Streamed chars", cur ? formatTokens(cur.chars) : last ? formatTokens(last.chars) : "—"),
       );
+      rows.push(kvLine("Context carried", formatContextCells(last)));
       rows.push(kvLine("Session average", avg === null ? "—" : Math.round(avg) + " tok/s"));
+      rows.push(kvLine("Delegated", formatDelegationCells(tracker.delegation(sessionID))));
+      rows.push(
+        "  Generated = text + reasoning · reasoning is exact from the last finished step · Context = input + cache handed to the model, ! at 300k or more",
+      );
 
       rows.push("");
-      rows.push("  By model · tok/s · out · in/cache · steps/sub · share");
+      rows.push(
+        "  By model · tok/s · gen · reas · in/cache · steps/sub · share · ! = heaviest context ≥300k",
+      );
       const byModel = tracker.byModel(sessionID).filter((r) => r.tokens > 0);
       for (let i = 0; i < Math.max(MODEL_SLOTS, byModel.length); i += 1) {
         const r = byModel[i];
