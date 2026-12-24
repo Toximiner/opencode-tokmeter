@@ -6,7 +6,14 @@
 
 const plugin = require('@opencode/plugin');
 const ui = require('@opencode/ui');
-const { createTracker, formatClock, formatTokens } = require('./speed.js');
+const { createTracker, formatClock, formatTokens, formatStepCells, formatModelCells, shortModel } =
+  require('./speed.js');
+
+// The panel renders a fixed skeleton: these are the row slots that always
+// exist, filled with placeholders while there is no data for them yet. Without
+// them, every section that appears mid-session pushes the rows below it down.
+const MODEL_SLOTS = 3;
+const STEP_SLOTS = 8;
 
 module.exports = plugin.defineWindow((ctx) => {
   const Server = ctx.GetService('Server');
@@ -15,6 +22,7 @@ module.exports = plugin.defineWindow((ctx) => {
   const Store = ctx.GetService('Store');
 
   const showTitlebar = Store.Value('show-titlebar', true);
+  const showSubagentSteps = Store.Value('show-subagent-steps', true);
   const changed = ctx.CreateSignal();
   const tracker = createTracker();
   let lastFire = 0;
@@ -153,132 +161,165 @@ module.exports = plugin.defineWindow((ctx) => {
     ]);
   }
 
+  // A row that reserves its line box while there is nothing to show, so the
+  // rows below it stay put when real data arrives.
+  function slotRow() {
+    return ui.row({ w: 'full', justify: 'between', gap: 12 }, [
+      ui.text(' ', { size: 12, color: 'text-weak' }),
+      ui.text(' ', { size: 12, weight: 'semibold', mono: true }),
+    ]);
+  }
+
+  // Long values are clipped instead of wrapping: a wrapped row grows taller,
+  // and height changes are exactly the jitter this panel is built to avoid.
+  // The untruncated model id stays available in the TUI panel, in `/sessions`,
+  // and in the step list of a subagent's own session.
+
   function renderPanel(view, props) {
     const now = Date.now();
+    const family = showSubagentSteps.Get();
     const cur = tracker.current(props.sessionId, now);
     const last = tracker.last(props.sessionId);
-    const hist = tracker.history(props.sessionId).filter((h) => h.tokPerSec !== null);
-    const avg = tracker.sessionAverage(props.sessionId);
+    const hist = tracker.history(props.sessionId, { family }).filter((h) => h.tokPerSec !== null);
+    const avg = tracker.sessionAverage(props.sessionId, { family });
 
     return view.Memo('tokmeter-panel', props.sessionId + ':' + changed.Version(), () => {
       const children = [
         ui.text('Model speed', { size: 16, weight: 'semibold' }),
       ];
 
-      if (cur && cur.tokPerSec !== null) {
-        // The note lives in a tooltip on the number, not in flow, so it
-        // never pushes the rows below it when it appears or disappears.
-        children.push(
-          ui.tooltip(
-            {},
-            [
-              ui.row({ gap: 8, align: 'center' }, [
-                ui.text(Math.round(cur.tokPerSec), { size: 40, weight: 'bold', mono: true }),
-                ui.col({ gap: 2 }, [
-                  ui.text('tok/s', { size: 16, weight: 'semibold' }),
-                  ui.badge({ text: 'live', variant: 'accent' }),
-                ]),
+      // One headline row in every state (live / waiting / last step / idle):
+      // the old 'Waiting for the first token…' block was taller than the
+      // number it replaced, so the whole panel jumped twice per step.
+      const head = cur
+        ? cur.tokPerSec !== null
+          ? {
+              value: String(Math.round(cur.tokPerSec)),
+              badge: 'live',
+              note: 'Live estimate from streamed text; exact value lands when the step ends.',
+            }
+          : {
+              value: '—',
+              badge: 'waiting',
+              note: 'The step has started, no text streamed yet, so there is no rate to measure.',
+            }
+        : last && last.tokPerSec !== null
+          ? {
+              value: String(Math.round(last.tokPerSec)),
+              badge: 'last step',
+              note: 'Exact rate of the last finished step.',
+            }
+          : { value: '—', badge: 'idle', note: 'No generation yet in this session.' };
+
+      children.push(
+        ui.tooltip(
+          {},
+          [
+            ui.row({ gap: 8, align: 'center' }, [
+              ui.text(head.value, { size: 40, weight: 'bold', mono: true }),
+              ui.col({ gap: 2 }, [
+                ui.text('tok/s', { size: 16, weight: 'semibold' }),
+                ui.badge({ text: head.badge, variant: cur ? 'accent' : 'neutral' }),
               ]),
-              ui.text('Live estimate from streamed text; exact value lands when the step ends.', {
-                size: 12,
-                color: 'text-weak',
-              }),
-            ],
-          ),
-        );
-      } else if (cur) {
-        children.push(
-          ui.text('Waiting for the first token…', { size: 16, weight: 'semibold' }),
-          ui.text('The step started; no streamed text yet.', { size: 12, color: 'text-weak' }),
-        );
-      } else if (last && last.tokPerSec !== null) {
-        children.push(
-          ui.row({ gap: 8, align: 'center' }, [
-            ui.text(Math.round(last.tokPerSec), { size: 40, weight: 'bold', mono: true }),
-            ui.col({ gap: 2 }, [
-              ui.text('tok/s', { size: 16, weight: 'semibold' }),
-              ui.badge({ text: 'last step', variant: 'neutral' }),
             ]),
-          ]),
-        );
-      } else {
-        children.push(ui.text('No generation yet in this session.', { color: 'text-weak' }));
-      }
+            ui.text(head.note, { size: 12, color: 'text-weak' }),
+          ],
+        ),
+      );
 
-      if (cur || last) {
-        const step = cur || last;
-        const rows = [];
-        if (step.model) rows.push(kvRow('Model', step.model));
-        if (step.ttftMs !== null && step.ttftMs !== undefined) {
-          rows.push(kvRow('TTFT', (step.ttftMs / 1000).toFixed(2) + ' s'));
-        }
-        if (cur) {
-          rows.push(kvRow('Elapsed', (cur.elapsedMs / 1000).toFixed(1) + ' s'));
-          rows.push(kvRow('Streamed chars', String(cur.chars)));
-          rows.push(kvRow('Estimated tokens', String(Math.round(cur.chars / tracker.charsPerToken))));
-        } else {
-          rows.push(kvRow('Tokens (output + reasoning)', String(last.tokens)));
-          rows.push(kvRow('Generation time', (last.durationMs / 1000).toFixed(2) + ' s'));
-        }
-        if (avg !== null) rows.push(kvRow('Session average', Math.round(avg) + ' tok/s'));
-        children.push(ui.col({ w: 'full', gap: 4 }, rows));
-      }
+      // Always the same six rows, in the same order, with the same labels:
+      // a live estimate is marked with '~' instead of renaming the row.
+      const step = cur || last;
+      const fmtSeconds = (ms) => (ms / 1000).toFixed(2) + ' s';
+      children.push(
+        ui.col({ w: 'full', gap: 4 }, [
+          kvRow('Model', shortModel((step && step.model) || '', 22) || '—'),
+          kvRow(
+            'TTFT',
+            step && step.ttftMs !== null && step.ttftMs !== undefined
+              ? fmtSeconds(step.ttftMs)
+              : '—',
+          ),
+          kvRow(
+            cur ? 'Elapsed' : 'Generation time',
+            cur ? fmtSeconds(cur.elapsedMs) : last ? fmtSeconds(last.durationMs) : '—',
+          ),
+          kvRow(
+            'Output tokens',
+            cur
+              ? '~' + formatTokens(Math.round(cur.chars / tracker.charsPerToken))
+              : last
+                ? formatTokens(last.tokens)
+                : '—',
+          ),
+          kvRow(
+            'Streamed chars',
+            cur ? formatTokens(cur.chars) : last ? formatTokens(last.chars) : '—',
+          ),
+          kvRow('Session average', avg === null ? '—' : Math.round(avg) + ' tok/s'),
+        ]),
+      );
 
-      // Per-model split for this session and its subagent sessions: shows how
-      // much of the run each model actually did, not just the last step.
+      // Per-model split for this session and its subagent sessions: how much of
+      // the run each model actually did, not just the last step. The column
+      // legend is a static row, so the rows themselves carry no unit guesses.
       const byModel = tracker.byModel(props.sessionId).filter((r) => r.tokens > 0);
-      if (byModel.length > 0) {
-        children.push(
+      const modelRows = byModel.map((r) =>
+        kvRow(
+          shortModel(r.model, 18) + (r.agents.length ? ' · ' + r.agents.join(',') : ''),
+          formatModelCells(r),
+        ),
+      );
+      while (modelRows.length < MODEL_SLOTS) modelRows.push(slotRow());
+      children.push(
+        ui.col({ w: 'full', gap: 4 }, [
           ui.text('By model', { size: 13, weight: 'semibold' }),
-          ui.col(
-            { w: 'full', gap: 2 },
-            byModel.map((r) =>
-              kvRow(
-                r.model + (r.agents.length ? ' · ' + r.agents.join(',') : ''),
-                (r.tokPerSec !== null ? Math.round(r.tokPerSec) + ' tok/s · ' : '') +
-                  formatTokens(r.tokens) + ' out · ' +
-                  formatTokens(r.input) +
-                  (r.cacheRead > 0 ? ' in (' + formatTokens(r.cacheRead) + ' cache)' : ' in') +
-                  ' · ' + r.steps + ' steps' +
-                  (r.subagentSteps ? ' (' + r.subagentSteps + ' in subagents)' : '') +
-                  ' · ' + Math.round(r.sharePct) + '%',
-              ),
-            ),
-          ),
+          ui.text('tok/s · out · in/cache · steps/sub · share', { size: 11, color: 'text-weak' }),
+          ui.col({ w: 'full', gap: 2 }, modelRows),
+        ]),
+      );
+
+      const recent = hist.slice(-STEP_SLOTS).reverse();
+      const stepRows = [];
+      for (let i = 0; i < STEP_SLOTS; i += 1) {
+        const h = recent[i];
+        stepRows.push(
+          h
+            ? kvRow(
+                '#' + String(h.seq).padStart(3) + ' · ' + formatClock(h.at) + ' · ' +
+                  shortModel(h.model, 12) + (h.agent ? ' [' + h.agent + ']' : '') +
+                  (h.sessionID === props.sessionId ? '' : ' *'),
+                formatStepCells(h),
+              )
+            : slotRow(),
         );
       }
+      children.push(
+        ui.col({ w: 'full', gap: 4 }, [
+          ui.text('Finished steps' + (family ? ' (incl. subagents)' : ''), { size: 13, weight: 'semibold' }),
+          ui.text('TTFT in seconds · * marks a step from a subagent session', { size: 11, color: 'text-weak' }),
+          ui.col({ w: 'full', gap: 2 }, stepRows),
+        ]),
+      );
 
-      if (hist.length > 1) {
-        children.push(
+      // History stays the last section on purpose: its sparkline needs two
+      // points, and as the bottom block its late arrival moves nothing.
+      children.push(
+        ui.col({ w: 'full', gap: 4 }, [
           ui.text('History', { size: 13, weight: 'semibold' }),
-          ui.chart({
-            kind: 'sparkline',
-            w: 'full',
-            height: 36,
-            series: [{ name: 'tok/s', values: hist.map((h) => h.tokPerSec) }],
-          }),
-        );
-      }
-
-      if (hist.length > 0) {
-        children.push(
-          ui.text('Finished steps', { size: 13, weight: 'semibold' }),
-          ui.col(
-            { w: 'full', gap: 2 },
-            hist
-              .slice(-8)
-              .reverse()
-              .map((h) =>
-                kvRow(
-                  '#' + (hist.indexOf(h) + 1) + ' · ' + formatClock(h.at) +
-                    (h.model ? ' · ' + h.model : ''),
-                  Math.round(h.tokPerSec) + ' tok/s · ' + h.tokens + ' tokens' +
-                    (h.ttftMs !== null ? ' · TTFT ' + (h.ttftMs / 1000).toFixed(1) + 's' : ''),
-                ),
+          hist.length > 1
+            ? ui.chart({
+                kind: 'sparkline',
+                w: 'full',
+                height: 36,
+                series: [{ name: 'tok/s', values: hist.map((h) => h.tokPerSec) }],
+              })
+            : ui.text(
+                hist.length === 1 ? 'One step so far — the sparkline needs two.' : 'No finished steps yet.',
+                { size: 12, color: 'text-weak' },
               ),
-          ),
-        );
-      }
+        ]),
+      );
 
       return ui.col({ w: 'full', pad: 16, gap: 12, fill: 'bg-base' }, children);
     });
@@ -308,6 +349,23 @@ module.exports = plugin.defineWindow((ctx) => {
         checked: showTitlebar.Get(),
         onChange: view.Handler((ev) => {
           showTitlebar.Set(!!ev.checked);
+          changed.Fire();
+        }),
+      }),
+  });
+
+  ctx.AddSetting({
+    id: 'show-subagent-steps',
+    title: 'Include subagent steps in the panel',
+    description:
+      'Mix the steps of delegated (subagent) sessions into the step list, sparkline and session average. ' +
+      'Each row is tagged with its agent; turn this off to see only the steps this session ran itself.',
+    keywords: 'subagent coder delegation model split history',
+    render: (view) =>
+      ui.switch({
+        checked: showSubagentSteps.Get(),
+        onChange: view.Handler((ev) => {
+          showSubagentSteps.Set(!!ev.checked);
           changed.Fire();
         }),
       }),

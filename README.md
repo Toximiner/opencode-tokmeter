@@ -7,14 +7,16 @@ Desktop (GUI):
 - A pill in the session header, before the usage numbers: `⚡ 42 tok/s` while a model is generating.
 - A side panel (click the pill, or `/tokmeter`) with TTFT, the current step,
   a per-model split, a history sparkline and finished steps with exact rates.
-- A setting in Settings › Plugins to hide the session-header pill.
+- Settings in Settings › Plugins: hide the session-header pill, and mix the
+  steps of subagent sessions into the step list (on by default).
 
 Terminal (TUI):
 
 - The same `⚡ 42 tok/s` pill in the prompt footer status row.
 - `/tokmeter` opens a session panel with TTFT, the live estimate, the
   session average, the per-model split and finished steps with timestamps.
-- Toggle the pill from the command palette (`TokMeter: Toggle footer speed pill`).
+- Toggle the pill or the subagent steps from the command palette
+  (`TokMeter: Toggle footer speed pill`, `TokMeter: Toggle subagent steps`).
 
 No privileged capabilities: the plugin only reads server events.
 
@@ -27,11 +29,34 @@ reads behind them, step count, and the share of generated output.
 
 - **Subagents are included.** A subagent runs in its own child session; the
   plugin subscribes to `session.created`, maps children to their parent, and
-  rolls their steps into the parent's rows (`6 in subagents` / `(6 sub)`).
+  rolls their steps into the parent's rows (the `steps/sub` cell reads
+  `22/7 st` — 22 steps, 7 of them in subagents).
+- **The step list can show them too.** `Finished steps` includes subagent steps
+  by default, each tagged with its agent (`[coder]`), and the session average
+  then covers the whole family. Turn it off — `show-subagent-steps` in Desktop
+  settings, `TokMeter: Toggle subagent steps in the TokMeter panel` in the TUI
+  palette — to see only the steps this session ran itself. A subagent's rows
+  are also visible on their own by opening that session in `/sessions`.
 - **Totals cover the whole run, not the visible step list.** `Finished steps`
   is capped at the last 20 steps; the split accumulates every step it has seen.
 - **It is live state, not history:** the totals reset when the host restarts,
   and sessions that existed before startup are only counted for their own steps.
+
+## A panel that does not move
+
+A metrics panel that jumps twice per step is hard to read while a session
+runs, so the layout is a fixed skeleton: the headline number, six key/value
+rows, three per-model slots, eight step slots and the history block are always
+printed, with placeholders where there is no data yet. Numbers are padded to
+constant widths inside a monospace column, so digits line up and a value
+gaining a digit cannot reflow its row; every field is always present instead of
+being added when it becomes interesting; and the sparkline is the bottom
+section, so the one block that needs two data points arrives without moving
+anything. Long model ids are clipped rather than wrapped — wrapping would add
+height and bring the jitter back — so the untruncated id lives where it already
+does: the TUI panel, `/sessions`, and the step list of a subagent's own session.
+Step numbers come from a tracker-wide counter, not a position in the capped list,
+so a step keeps its `#12` while the window slides underneath it.
 
 ## How the rate is computed
 
@@ -89,14 +114,19 @@ On first run, approve the plugin in the dialog (it asks for no capabilities).
 ## Develop
 
 ```sh
-npm run check   # syntax-check gui/init.js and gui/speed.js
-npm test        # unit tests for gui/speed.js + a smoke test of gui/init.js
+npm run check    # syntax-check gui/init.js and gui/speed.js
+npm test         # tracker units + a Desktop smoke test + the ESM parity check
+npm run sync:tui # regenerate tui/speed.mjs after editing gui/speed.js
 ```
 
 `gui/speed.js` is pure, host-free logic shared by both halves;
 `gui/init.js` is the CommonJS Desktop half (`plugin.defineWindow`) and
 `tui/index.tsx` is the Solid/OpenTUI terminal half. Each only wires the
 tracker to its host's event stream.
+
+The TUI host cannot load CommonJS, so `tui/speed.mjs` is a generated ESM twin of
+`gui/speed.js` — edit the Desktop file, then run `npm run sync:tui`;
+`test/tui-speed.parity.test.js` fails if the two drift apart.
 
 ## Release flow
 

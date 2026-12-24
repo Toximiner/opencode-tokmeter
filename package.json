@@ -39,6 +39,7 @@
   },
   "scripts": {
     "check": "node --check gui/init.js && node --check gui/speed.js",
+    "sync:tui": "node scripts/sync-tui-tracker.mjs",
     "test": "node --test \"test/*.test.js\""
   },
   "devDependencies": {},

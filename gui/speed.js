@@ -60,6 +60,41 @@ function formatTokens(n) {
   return (n / 1000000).toFixed(1) + 'M';
 }
 
+// Model ids are long ('qwen3.8-flash-next-nvfp4') and the panel is narrow:
+// clip them so a row never wraps, and the full id can stay in a tooltip.
+function shortModel(name, max = 12) {
+  const text = String(name || '');
+  if (!text || text.length <= max) return text;
+  return text.slice(0, Math.max(1, max - 1)) + '…';
+}
+
+// Fixed-width cells for the step rows. The value column is rendered in a
+// monospace face and right-aligned, so padding numbers to a constant width
+// makes the digits line up across rows and stops a row from reflowing the
+// moment a number gains a digit.
+function formatStepCells(entry) {
+  const speed = entry.tokPerSec === null ? '—' : String(Math.round(entry.tokPerSec));
+  const ttft = entry.ttftMs === null ? '—' : (entry.ttftMs / 1000).toFixed(1) + 's';
+  return (
+    speed.padStart(4) + ' tok/s  ' +
+    formatTokens(entry.tokens).padStart(5) + ' tok  TTFT ' + ttft.padStart(5)
+  );
+}
+
+// Same idea for the per-model rows: tok/s, generated, input/cache,
+// steps/subagent-steps, share of output. Every field is always present, so
+// all model rows have the exact same width and line up in columns.
+function formatModelCells(row) {
+  const speed = row.tokPerSec === null ? '—' : String(Math.round(row.tokPerSec));
+  return (
+    speed.padStart(4) + ' tok/s  ' +
+    formatTokens(row.tokens).padStart(5) + ' out  ' +
+    formatTokens(row.input).padStart(5) + ' in/' + formatTokens(row.cacheRead).padStart(5) + 'c  ' +
+    String(row.steps).padStart(3) + '/' + String(row.subagentSteps).padStart(2) + ' st  ' +
+    String(Math.round(row.sharePct)).padStart(3) + '%'
+  );
+}
+
 function pushSample(step, now) {
   step.samples.push({ t: now, chars: step.chars });
   step.samples = step.samples.filter((s) => now - s.t <= WINDOW_MS);
@@ -75,6 +110,10 @@ function createTracker() {
   const sessions = new Map();
   // sessionID -> Map<modelKey, agg>: never truncated, unlike `history`.
   const totals = new Map();
+  // Monotonic step number over the tracker's lifetime. History is a sliding
+  // window, so numbering rows by their index in it would rename the same step
+  // every time the window shifts; `seq` keeps a step's number stable.
+  let stepSeq = 0;
 
   function totalsFor(sessionID) {
     let perModel = totals.get(sessionID);
@@ -97,6 +136,17 @@ function createTracker() {
       }
     }
     return ids;
+  }
+
+  // Finished steps in view for a panel: one session, or that session plus its
+  // child (subagent) sessions, oldest first and capped at MAX_HISTORY.
+  function listFor(sessionID, opts) {
+    if (!sessionID) return [];
+    if (!opts || !opts.family) return history.get(sessionID) || [];
+    const merged = [];
+    for (const id of familyOf(sessionID)) merged.push(...(history.get(id) || []));
+    merged.sort((a, b) => a.at - b.at || a.seq - b.seq);
+    return merged.length > MAX_HISTORY ? merged.slice(-MAX_HISTORY) : merged;
   }
 
   return {
@@ -171,6 +221,8 @@ function createTracker() {
         tokens: generated,
         input: (data.tokens && data.tokens.input) || 0,
         cacheRead: (data.tokens && data.tokens.cache && data.tokens.cache.read) || 0,
+        chars: step.chars,
+        seq: (stepSeq += 1),
         ttftMs: step.firstTokenAt !== null ? step.firstTokenAt - step.startedAt : null,
         durationMs,
         tokPerSec: generated > 0 && durationMs > 0 ? generated / (durationMs / 1000) : null,
@@ -253,16 +305,18 @@ function createTracker() {
       return last.get(sessionID) || null;
     },
 
-    history(sessionID) {
-      return (history.get(sessionID) || []).slice();
+    // Finished steps, oldest first. With `{ family: true }` the steps of child
+    // (subagent) sessions join this session's own, so a panel showing the
+    // parent can also show what a delegated model did.
+    history(sessionID, opts) {
+      return listFor(sessionID, opts).slice();
     },
 
-    // Token-weighted average over finished steps of this session.
-    sessionAverage(sessionID) {
-      const list = history.get(sessionID) || [];
+    // Token-weighted average over the finished steps in view.
+    sessionAverage(sessionID, opts) {
       let tokens = 0;
       let seconds = 0;
-      for (const entry of list) {
+      for (const entry of listFor(sessionID, opts)) {
         if (entry.tokPerSec !== null && entry.durationMs > 0) {
           tokens += entry.tokens;
           seconds += entry.durationMs / 1000;
@@ -319,4 +373,13 @@ function createTracker() {
   };
 }
 
-module.exports = { createTracker, formatClock, formatTokens, WINDOW_MS, DEFAULT_CHARS_PER_TOKEN };
+module.exports = {
+  createTracker,
+  formatClock,
+  formatTokens,
+  shortModel,
+  formatStepCells,
+  formatModelCells,
+  WINDOW_MS,
+  DEFAULT_CHARS_PER_TOKEN,
+};
