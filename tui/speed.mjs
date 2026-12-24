@@ -66,6 +66,14 @@ export function shortModel(name, max = 12) {
   return text.slice(0, Math.max(1, max - 1)) + '…';
 }
 
+// Session ids ('ses_…') are long and meaningless to read; the tail is what the
+// host's own session list shows, so keep that and mark the clip.
+export function shortSession(sessionID, max = 6) {
+  const id = String(sessionID || '');
+  if (!id || id.length <= max) return id;
+  return '…' + id.slice(-(max - 1));
+}
+
 // Fixed-width cells for the step rows. The value column is rendered in a
 // monospace face and right-aligned, so padding numbers to a constant width
 // makes the digits line up across rows and stops a row from reflowing the
@@ -125,6 +133,32 @@ export function formatDelegationCells(delegation) {
   );
 }
 
+// Day totals are the one number worth keeping across restarts, so both halves
+// persist them. Enough days to cover a couple of working weeks.
+export const MAX_DAYS = 60;
+
+// The 'Today (all sessions)' row: what a calendar day of work has cost so far.
+export function formatDailyCells(day) {
+  const d = day || {};
+  return (
+    String(d.steps || 0).padStart(3) + ' st  ' +
+    formatTokens(d.tokens || 0).padStart(5) + ' gen  ' +
+    formatTokens(d.input || 0).padStart(5) + ' in  ' +
+    formatTokens(d.cacheRead || 0).padStart(5) + 'c'
+  );
+}
+
+// A 'Busiest sessions' row: each session's share of everything measured since
+// the host started, so a background subagent cannot spend tokens quietly.
+export function formatSessionCells(row) {
+  const r = row || {};
+  return (
+    formatTokens(r.tokens || 0).padStart(6) + ' gen  ' +
+    String(r.steps || 0).padStart(3) + ' st  ' +
+    String(Math.round(r.sharePct || 0)).padStart(3) + '%'
+  );
+}
+
 function pushSample(step, now) {
   step.samples.push({ t: now, chars: step.chars });
   step.samples = step.samples.filter((s) => now - s.t <= WINDOW_MS);
@@ -144,6 +178,52 @@ export function createTracker() {
   // window, so numbering rows by their index in it would rename the same step
   // every time the window shifts; `seq` keeps a step's number stable.
   let stepSeq = 0;
+  // Calendar-day totals in local time, keyed 'YYYY-MM-DD' so keys sort as
+  // strings. These are the only numbers the plugin persists: both halves seed
+  // them from their host store at startup and write them back after a step.
+  const daily = new Map();
+
+  function dayKey(atMs) {
+    const d = new Date(atMs);
+    return (
+      d.getFullYear() +
+      '-' + String(d.getMonth() + 1).padStart(2, '0') +
+      '-' + String(d.getDate()).padStart(2, '0')
+    );
+  }
+
+  function dayFor(key) {
+    let day = daily.get(key);
+    if (day) return day;
+    if (daily.size >= MAX_DAYS) {
+      for (const old of [...daily.keys()].sort().slice(0, daily.size - MAX_DAYS + 1)) {
+        daily.delete(old);
+      }
+    }
+    day = { steps: 0, tokens: 0, reasoning: 0, input: 0, cacheRead: 0 };
+    daily.set(key, day);
+    return day;
+  }
+
+  function recordDaily(entry, atMs) {
+    const day = dayFor(dayKey(atMs));
+    day.steps += 1;
+    day.tokens += entry.tokens;
+    day.reasoning += entry.reasoning;
+    day.input += entry.input;
+    day.cacheRead += entry.cacheRead;
+  }
+
+  function normalizeDay(key, day) {
+    return {
+      date: key,
+      steps: day.steps,
+      tokens: day.tokens,
+      reasoning: day.reasoning,
+      input: day.input,
+      cacheRead: day.cacheRead,
+    };
+  }
 
   function totalsFor(sessionID) {
     let perModel = totals.get(sessionID);
@@ -296,6 +376,7 @@ export function createTracker() {
         agg.ttftCount += 1;
       }
       agg.lastAt = entry.at;
+      recordDaily(entry, entry.at);
       perModel.set(key, agg);
 
       return entry;
@@ -369,6 +450,92 @@ export function createTracker() {
     // tokens, token-weighted rate, share of the output, and how much of the
     // work ran in child sessions. Totals cover the whole run, not the
     // MAX_HISTORY window, and reset when the host restarts.
+    // Today's totals, normalized for display, or null when nothing ran yet.
+    // The timestamp is a parameter so tests (and any future backfill) can ask
+    // about a specific moment instead of the wall clock.
+    today(atMs = Date.now()) {
+      const key = dayKey(atMs);
+      const day = daily.get(key);
+      return day ? normalizeDay(key, day) : null;
+    },
+
+    // JSON-safe snapshot for the host store: plain objects, no Maps.
+    dailyTotals() {
+      const out = {};
+      for (const [key, day] of daily) {
+        out[key] = {
+          steps: day.steps,
+          tokens: day.tokens,
+          reasoning: day.reasoning,
+          input: day.input,
+          cacheRead: day.cacheRead,
+        };
+      }
+      return out;
+    },
+
+    // Hydrate from a persisted snapshot. Keys the tracker has already seen win:
+    // live counts are never overwritten by an older copy on disk. A snapshot
+    // written by an older plugin version may carry a `models` map — ignored.
+    seedDaily(totals) {
+      if (!totals || typeof totals !== 'object') return;
+      for (const key of Object.keys(totals)) {
+        const src = totals[key];
+        if (!src || typeof src !== 'object' || daily.has(key)) continue;
+        const day = dayFor(key);
+        day.steps = src.steps || 0;
+        day.tokens = src.tokens || 0;
+        day.reasoning = src.reasoning || 0;
+        day.input = src.input || 0;
+        day.cacheRead = src.cacheRead || 0;
+      }
+    },
+
+    // Forget everything the panels show, without restarting the host. Day
+    // totals are dropped too — the caller clears its store in the same action.
+    resetAll() {
+      active.clear();
+      last.clear();
+      history.clear();
+      sessions.clear();
+      totals.clear();
+      daily.clear();
+      stepSeq = 0;
+      charsPerToken = DEFAULT_CHARS_PER_TOKEN;
+    },
+
+    // Sessions ranked by what they generated since the host started. Live
+    // state only: sessions that ended before startup are not reconstructed.
+    topSessions(limit = 3) {
+      const rows = [];
+      let all = 0;
+      for (const [sessionID, perModel] of totals) {
+        let tokens = 0;
+        let steps = 0;
+        let model = '';
+        let best = -1;
+        const agents = new Set();
+        for (const agg of perModel.values()) {
+          tokens += agg.tokens;
+          steps += agg.steps;
+          for (const agent of agg.agents) agents.add(agent);
+          if (agg.tokens > best) {
+            best = agg.tokens;
+            model = agg.model;
+          }
+        }
+        if (steps === 0) continue;
+        all += tokens;
+        // Agents come from the steps themselves: the host does not always
+        // announce sessions that were already running when it started.
+        rows.push({ sessionID, agent: [...agents].sort().join(','), model, tokens, steps });
+      }
+      rows.sort((a, b) => b.tokens - a.tokens);
+      const top = rows.slice(0, Math.max(0, limit));
+      for (const row of top) row.sharePct = all > 0 ? (row.tokens / all) * 100 : 0;
+      return top;
+    },
+
     byModel(sessionID) {
       if (!sessionID) return [];
       const merged = new Map();

@@ -26,11 +26,15 @@ const EXPORTED = [
   'function formatClock',
   'function formatTokens',
   'function shortModel',
+  'function shortSession',
   'function formatStepCells',
   'function formatModelCells',
   'function formatContextCells',
   'function formatDelegationCells',
+  'function formatDailyCells',
+  'function formatSessionCells',
   'const CONTEXT_WARN_TOKENS',
+  'const MAX_DAYS',
   'function createTracker',
 ];
 
