@@ -60,6 +60,7 @@ test('init registers header slot, panel, command and setting', () => {
   assert.deepEqual(
     eventHandlers.map((h) => h.prefix).sort(),
     [
+      'session.created',
       'session.reasoning.delta',
       'session.step.ended',
       'session.step.failed',

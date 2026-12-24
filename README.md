@@ -6,17 +6,32 @@ Desktop (GUI):
 
 - A pill in the session header, before the usage numbers: `⚡ 42 tok/s` while a model is generating.
 - A side panel (click the pill, or `/tokmeter`) with TTFT, the current step,
-  a history sparkline and finished steps with exact rates.
+  a per-model split, a history sparkline and finished steps with exact rates.
 - A setting in Settings › Plugins to hide the session-header pill.
 
 Terminal (TUI):
 
 - The same `⚡ 42 tok/s` pill in the prompt footer status row.
 - `/tokmeter` opens a session panel with TTFT, the live estimate, the
-  session average and finished steps with timestamps.
+  session average, the per-model split and finished steps with timestamps.
 - Toggle the pill from the command palette (`TokMeter: Toggle footer speed pill`).
 
 No privileged capabilities: the plugin only reads server events.
+
+## The per-model split
+
+Mixed-model workflows (a fast model driving the session, a stronger one in a
+subagent) need to show where the tokens actually went. `By model` answers that
+per row: token-weighted rate, generated tokens, input tokens with the cache
+reads behind them, step count, and the share of generated output.
+
+- **Subagents are included.** A subagent runs in its own child session; the
+  plugin subscribes to `session.created`, maps children to their parent, and
+  rolls their steps into the parent's rows (`6 in subagents` / `(6 sub)`).
+- **Totals cover the whole run, not the visible step list.** `Finished steps`
+  is capped at the last 20 steps; the split accumulates every step it has seen.
+- **It is live state, not history:** the totals reset when the host restarts,
+  and sessions that existed before startup are only counted for their own steps.
 
 ## How the rate is computed
 

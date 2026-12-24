@@ -6,7 +6,7 @@
 
 const plugin = require('@opencode/plugin');
 const ui = require('@opencode/ui');
-const { createTracker, formatClock } = require('./speed.js');
+const { createTracker, formatClock, formatTokens } = require('./speed.js');
 
 module.exports = plugin.defineWindow((ctx) => {
   const Server = ctx.GetService('Server');
@@ -53,6 +53,7 @@ module.exports = plugin.defineWindow((ctx) => {
   // One subscription per exact event type (as in the docs example):
   // a 'session.' prefix subscription delivered nothing in practice.
   const handlers = {
+    'session.created': (event) => { tracker.onSessionCreated(event); fire(true); },
     'session.step.started': (event) => { tracker.onStepStarted(event); fire(true); },
     'session.step.first-token': (event) => { tracker.onFirstToken(event); fire(true); },
     'session.text.delta': (event) => { tracker.onDelta(event); fire(false); },
@@ -221,6 +222,30 @@ module.exports = plugin.defineWindow((ctx) => {
         }
         if (avg !== null) rows.push(kvRow('Session average', Math.round(avg) + ' tok/s'));
         children.push(ui.col({ w: 'full', gap: 4 }, rows));
+      }
+
+      // Per-model split for this session and its subagent sessions: shows how
+      // much of the run each model actually did, not just the last step.
+      const byModel = tracker.byModel(props.sessionId).filter((r) => r.tokens > 0);
+      if (byModel.length > 0) {
+        children.push(
+          ui.text('By model', { size: 13, weight: 'semibold' }),
+          ui.col(
+            { w: 'full', gap: 2 },
+            byModel.map((r) =>
+              kvRow(
+                r.model + (r.agents.length ? ' · ' + r.agents.join(',') : ''),
+                (r.tokPerSec !== null ? Math.round(r.tokPerSec) + ' tok/s · ' : '') +
+                  formatTokens(r.tokens) + ' out · ' +
+                  formatTokens(r.input) +
+                  (r.cacheRead > 0 ? ' in (' + formatTokens(r.cacheRead) + ' cache)' : ' in') +
+                  ' · ' + r.steps + ' steps' +
+                  (r.subagentSteps ? ' (' + r.subagentSteps + ' in subagents)' : '') +
+                  ' · ' + Math.round(r.sharePct) + '%',
+              ),
+            ),
+          ),
+        );
       }
 
       if (hist.length > 1) {
