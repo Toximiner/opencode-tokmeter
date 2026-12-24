@@ -28,6 +28,9 @@ const EXPORTED = [
   'function shortModel',
   'function formatStepCells',
   'function formatModelCells',
+  'function formatContextCells',
+  'function formatDelegationCells',
+  'const CONTEXT_WARN_TOKENS',
   'function createTracker',
 ];
 

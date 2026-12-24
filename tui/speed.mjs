@@ -20,8 +20,12 @@ function newAgg(key) {
     steps: 0,
     subagentSteps: 0,
     tokens: 0,
+    reasoning: 0,
     input: 0,
     cacheRead: 0,
+    // Heaviest context this model was handed in one step: what it costs to keep
+    // it in the conversation, not what it produced.
+    contextMax: 0,
     seconds: 0,
     ttftSumMs: 0,
     ttftCount: 0,
@@ -82,10 +86,42 @@ export function formatModelCells(row) {
   const speed = row.tokPerSec === null ? '—' : String(Math.round(row.tokPerSec));
   return (
     speed.padStart(4) + ' tok/s  ' +
-    formatTokens(row.tokens).padStart(5) + ' out  ' +
+    // `gen` = generated tokens (text + reasoning): the rate above is computed
+    // from it, so the two must not disagree. `reas` is the reasoning part.
+    formatTokens(row.tokens).padStart(5) + ' gen  ' +
+    formatTokens(row.reasoning).padStart(5) + ' reas  ' +
     formatTokens(row.input).padStart(5) + ' in/' + formatTokens(row.cacheRead).padStart(5) + 'c  ' +
     String(row.steps).padStart(3) + '/' + String(row.subagentSteps).padStart(2) + ' st  ' +
-    String(Math.round(row.sharePct)).padStart(3) + '%'
+    String(Math.round(row.sharePct)).padStart(3) + '%' +
+    warnCell(row.contextMax)
+  );
+}
+
+// A step's context is everything the model was handed: uncached input plus the
+// cache it read from and wrote to. Past this size a session is usually cheaper
+// to hand to a fresh subagent than to keep feeding, so the panel flags it.
+export const CONTEXT_WARN_TOKENS = 300000;
+
+function warnCell(context) {
+  return context >= CONTEXT_WARN_TOKENS ? ' !' : '  ';
+}
+
+// The 'Context carried' row: how expensive the conversation has become to
+// carry, plus the flag when it crosses CONTEXT_WARN_TOKENS.
+export function formatContextCells(entry) {
+  const context = (entry && entry.context) || 0;
+  return formatTokens(context).padStart(6) + ' tok' + warnCell(context);
+}
+
+// The 'Delegated' row: child sessions that ran work, their steps, what they
+// produced and what they had to be given to get oriented.
+export function formatDelegationCells(delegation) {
+  const d = delegation || {};
+  return (
+    String(d.sessions || 0).padStart(2) + ' sess ' +
+    String(d.steps || 0).padStart(3) + ' st  ' +
+    formatTokens(d.tokens || 0).padStart(5) + ' gen  ' +
+    formatTokens(d.input || 0).padStart(5) + ' in'
   );
 }
 
@@ -204,6 +240,10 @@ export function createTracker() {
       const tokens = (data.tokens && data.tokens.output) || 0;
       const reasoning = (data.tokens && data.tokens.reasoning) || 0;
       const generated = tokens + reasoning;
+      const cache = (data.tokens && data.tokens.cache) || {};
+      const input = data.tokens && data.tokens.input ? data.tokens.input : 0;
+      const cacheRead = cache.read ? cache.read : 0;
+      const cacheWrite = cache.write ? cache.write : 0;
       const base = step.firstTokenAt !== null ? step.firstTokenAt : step.startedAt;
       const durationMs = now - base;
       const entry = {
@@ -213,8 +253,12 @@ export function createTracker() {
         model: step.model,
         providerID: step.providerID,
         tokens: generated,
-        input: (data.tokens && data.tokens.input) || 0,
-        cacheRead: (data.tokens && data.tokens.cache && data.tokens.cache.read) || 0,
+        reasoning,
+        input,
+        cacheRead,
+        // Everything the model was handed for this step — what keeping the
+        // conversation costs, as opposed to what the model produced.
+        context: input + cacheRead + cacheWrite,
         chars: step.chars,
         seq: (stepSeq += 1),
         ttftMs: step.firstTokenAt !== null ? step.firstTokenAt - step.startedAt : null,
@@ -242,8 +286,10 @@ export function createTracker() {
       if (entry.agent) agg.agents.add(entry.agent);
       agg.steps += 1;
       agg.tokens += generated;
+      agg.reasoning += reasoning;
       agg.input += entry.input;
       agg.cacheRead += entry.cacheRead;
+      if (entry.context > agg.contextMax) agg.contextMax = entry.context;
       if (entry.tokPerSec !== null && entry.durationMs > 0) agg.seconds += entry.durationMs / 1000;
       if (entry.ttftMs !== null) {
         agg.ttftSumMs += entry.ttftMs;
@@ -337,8 +383,10 @@ export function createTracker() {
           row.steps += agg.steps;
           if (id !== sessionID) row.subagentSteps += agg.steps;
           row.tokens += agg.tokens;
+          row.reasoning += agg.reasoning;
           row.input += agg.input;
           row.cacheRead += agg.cacheRead;
+          if (agg.contextMax > row.contextMax) row.contextMax = agg.contextMax;
           row.seconds += agg.seconds;
           row.ttftSumMs += agg.ttftSumMs;
           row.ttftCount += agg.ttftCount;
@@ -353,8 +401,10 @@ export function createTracker() {
         steps: agg.steps,
         subagentSteps: agg.subagentSteps,
         tokens: agg.tokens,
+        reasoning: agg.reasoning,
         input: agg.input,
         cacheRead: agg.cacheRead,
+        contextMax: agg.contextMax,
         tokPerSec: agg.seconds > 0 ? agg.tokens / agg.seconds : null,
         ttftAvgMs: agg.ttftCount > 0 ? agg.ttftSumMs / agg.ttftCount : null,
         lastAt: agg.lastAt,
@@ -363,6 +413,30 @@ export function createTracker() {
       for (const row of rows) row.sharePct = total > 0 ? (row.tokens / total) * 100 : 0;
       rows.sort((a, b) => b.tokens - a.tokens || String(a.model).localeCompare(String(b.model)));
       return rows;
+    },
+
+    // What delegation cost: the work that ran in this session's child (subagent)
+    // sessions. A subagent starts with a fresh context, so its input is the
+    // price of moving a task to another model — the number that decides whether
+    // a small task was worth handing over at all. Sessions that have not run a
+    // step yet are not counted.
+    delegation(sessionID) {
+      const total = { sessions: 0, steps: 0, tokens: 0, reasoning: 0, input: 0, cacheRead: 0 };
+      if (!sessionID) return total;
+      for (const id of familyOf(sessionID)) {
+        if (id === sessionID) continue;
+        const perModel = totals.get(id);
+        if (!perModel) continue;
+        total.sessions += 1;
+        for (const agg of perModel.values()) {
+          total.steps += agg.steps;
+          total.tokens += agg.tokens;
+          total.reasoning += agg.reasoning;
+          total.input += agg.input;
+          total.cacheRead += agg.cacheRead;
+        }
+      }
+      return total;
     },
   };
 }
