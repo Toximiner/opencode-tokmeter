@@ -31,6 +31,8 @@ async function runScenario(mod) {
     last: tracker.last('s1'),
     history: tracker.history('s1'),
     average: tracker.sessionAverage('s1'),
+    byModel: tracker.byModel('s1'),
+    tokens: mod.formatTokens(1234),
     charsPerToken: tracker.charsPerToken,
     currentAfterEnd: tracker.current('s1', 3100),
     clock: mod.formatClock(new Date(2026, 11, 23, 9, 5, 3).getTime()),

@@ -13,6 +13,27 @@ const WINDOW_MS = 2000;
 const MIN_SPAN_MS = 250;
 const DEFAULT_CHARS_PER_TOKEN = 4;
 const MAX_HISTORY = 20;
+// Session bookkeeping is a flat id -> parent map; cap it so a long-lived
+// Desktop run cannot grow it without bound.
+const MAX_SESSIONS = 2000;
+
+function newAgg(key) {
+  return {
+    key,
+    model: '',
+    providerID: '',
+    agents: new Set(),
+    steps: 0,
+    subagentSteps: 0,
+    tokens: 0,
+    input: 0,
+    cacheRead: 0,
+    seconds: 0,
+    ttftSumMs: 0,
+    ttftCount: 0,
+    lastAt: 0,
+  };
+}
 
 function findActive(active, data) {
   if (!data || !data.sessionID) return undefined;
@@ -30,6 +51,15 @@ function formatClock(atMs) {
   return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
 
+// Compact token counts for the per-model split rows (12345 -> '12.3k').
+function formatTokens(n) {
+  if (!Number.isFinite(n) || n <= 0) return '0';
+  if (n < 1000) return String(Math.round(n));
+  if (n < 10000) return (n / 1000).toFixed(1) + 'k';
+  if (n < 1000000) return Math.round(n / 1000) + 'k';
+  return (n / 1000000).toFixed(1) + 'M';
+}
+
 function pushSample(step, now) {
   step.samples.push({ t: now, chars: step.chars });
   step.samples = step.samples.filter((s) => now - s.t <= WINDOW_MS);
@@ -40,6 +70,34 @@ function createTracker() {
   const active = new Map();
   const last = new Map();
   const history = new Map();
+  // sessionID -> { parentID, agent }: lets a per-session split roll child
+  // (subagent) sessions into the parent the panel is showing.
+  const sessions = new Map();
+  // sessionID -> Map<modelKey, agg>: never truncated, unlike `history`.
+  const totals = new Map();
+
+  function totalsFor(sessionID) {
+    let perModel = totals.get(sessionID);
+    if (!perModel) {
+      perModel = new Map();
+      totals.set(sessionID, perModel);
+    }
+    return perModel;
+  }
+
+  function familyOf(sessionID) {
+    const ids = [sessionID];
+    const seen = new Set([sessionID]);
+    for (let i = 0; i < ids.length && ids.length < MAX_SESSIONS; i += 1) {
+      for (const [id, info] of sessions) {
+        if (info.parentID && info.parentID === ids[i] && !seen.has(id)) {
+          seen.add(id);
+          ids.push(id);
+        }
+      }
+    }
+    return ids;
+  }
 
   return {
     get charsPerToken() {
@@ -52,6 +110,7 @@ function createTracker() {
       active.set(data.sessionID, {
         sessionID: data.sessionID,
         assistantMessageID: data.assistantMessageID,
+        agent: data.agent || '',
         model: (data.model && data.model.id) || '',
         providerID: (data.model && data.model.providerID) || '',
         startedAt: typeof data.started === 'number' && data.started > 0 ? data.started : now,
@@ -59,6 +118,19 @@ function createTracker() {
         chars: 0,
         samples: [],
         state: 'waiting',
+      });
+    },
+
+    // Child sessions carry their own steps; remembering the parent keeps the
+    // per-model split honest for the session the panel is showing.
+    onSessionCreated(event, now = Date.now()) {
+      const data = event && event.data;
+      if (!data || !data.sessionID) return;
+      if (sessions.size > MAX_SESSIONS) sessions.clear();
+      sessions.set(data.sessionID, {
+        parentID: data.parentID || null,
+        agent: data.agent || '',
+        createdAt: now,
       });
     },
 
@@ -93,9 +165,12 @@ function createTracker() {
       const entry = {
         sessionID: step.sessionID,
         assistantMessageID: step.assistantMessageID,
+        agent: step.agent,
         model: step.model,
         providerID: step.providerID,
         tokens: generated,
+        input: (data.tokens && data.tokens.input) || 0,
+        cacheRead: (data.tokens && data.tokens.cache && data.tokens.cache.read) || 0,
         ttftMs: step.firstTokenAt !== null ? step.firstTokenAt - step.startedAt : null,
         durationMs,
         tokPerSec: generated > 0 && durationMs > 0 ? generated / (durationMs / 1000) : null,
@@ -112,6 +187,25 @@ function createTracker() {
       if (list.length > MAX_HISTORY) list.shift();
       history.set(step.sessionID, list);
       last.set(step.sessionID, entry);
+
+      const key = entry.model || entry.providerID || 'unknown';
+      const perModel = totalsFor(step.sessionID);
+      const agg = perModel.get(key) || newAgg(key);
+      agg.model = entry.model;
+      agg.providerID = entry.providerID;
+      if (entry.agent) agg.agents.add(entry.agent);
+      agg.steps += 1;
+      agg.tokens += generated;
+      agg.input += entry.input;
+      agg.cacheRead += entry.cacheRead;
+      if (entry.tokPerSec !== null && entry.durationMs > 0) agg.seconds += entry.durationMs / 1000;
+      if (entry.ttftMs !== null) {
+        agg.ttftSumMs += entry.ttftMs;
+        agg.ttftCount += 1;
+      }
+      agg.lastAt = entry.at;
+      perModel.set(key, agg);
+
       return entry;
     },
 
@@ -176,7 +270,53 @@ function createTracker() {
       }
       return seconds > 0 ? tokens / seconds : null;
     },
+
+    // Per-model split for this session *and its subagent sessions*: generated
+    // tokens, token-weighted rate, share of the output, and how much of the
+    // work ran in child sessions. Totals cover the whole run, not the
+    // MAX_HISTORY window, and reset when the host restarts.
+    byModel(sessionID) {
+      if (!sessionID) return [];
+      const merged = new Map();
+      for (const id of familyOf(sessionID)) {
+        const perModel = totals.get(id);
+        if (!perModel) continue;
+        for (const agg of perModel.values()) {
+          const row = merged.get(agg.key) || newAgg(agg.key);
+          row.model = row.model || agg.model;
+          row.providerID = row.providerID || agg.providerID;
+          for (const agent of agg.agents) row.agents.add(agent);
+          row.steps += agg.steps;
+          if (id !== sessionID) row.subagentSteps += agg.steps;
+          row.tokens += agg.tokens;
+          row.input += agg.input;
+          row.cacheRead += agg.cacheRead;
+          row.seconds += agg.seconds;
+          row.ttftSumMs += agg.ttftSumMs;
+          row.ttftCount += agg.ttftCount;
+          if (agg.lastAt > row.lastAt) row.lastAt = agg.lastAt;
+          merged.set(agg.key, row);
+        }
+      }
+      const rows = [...merged.values()].map((agg) => ({
+        model: agg.model,
+        providerID: agg.providerID,
+        agents: [...agg.agents].sort(),
+        steps: agg.steps,
+        subagentSteps: agg.subagentSteps,
+        tokens: agg.tokens,
+        input: agg.input,
+        cacheRead: agg.cacheRead,
+        tokPerSec: agg.seconds > 0 ? agg.tokens / agg.seconds : null,
+        ttftAvgMs: agg.ttftCount > 0 ? agg.ttftSumMs / agg.ttftCount : null,
+        lastAt: agg.lastAt,
+      }));
+      const total = rows.reduce((sum, row) => sum + row.tokens, 0);
+      for (const row of rows) row.sharePct = total > 0 ? (row.tokens / total) * 100 : 0;
+      rows.sort((a, b) => b.tokens - a.tokens || String(a.model).localeCompare(String(b.model)));
+      return rows;
+    },
   };
 }
 
-module.exports = { createTracker, formatClock, WINDOW_MS, DEFAULT_CHARS_PER_TOKEN };
+module.exports = { createTracker, formatClock, formatTokens, WINDOW_MS, DEFAULT_CHARS_PER_TOKEN };
