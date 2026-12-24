@@ -43,7 +43,18 @@ test('init registers header slot, panel, command and setting', () => {
       RoutedChanged: { Connect: () => {} },
     },
     Layout: { TogglePanel: () => {} },
-    Store: { Value: (name, def) => ({ Get: () => def, Set: () => {} }) },
+    Store: {
+      // Records what the plugin writes, so a test can prove the persistence
+      // wiring in both directions (seed at startup, write-back on each step).
+      saved: {},
+      Value(name, def) {
+        const self = this;
+        return {
+          Get: () => (name in self.saved ? self.saved[name] : def),
+          Set: (value) => { self.saved[name] = JSON.parse(JSON.stringify(value)); },
+        };
+      },
+    },
   };
   const ctx = {
     CreateSignal: () => ({ Fire: () => {}, Version: () => 0 }),
@@ -56,7 +67,7 @@ test('init registers header slot, panel, command and setting', () => {
   defineWindowFn(ctx);
 
   const kinds = contributions.map(([k]) => k).sort();
-  assert.deepEqual(kinds, ['command', 'panel', 'setting', 'setting', 'slot']);
+  assert.deepEqual(kinds, ['command', 'panel', 'setting', 'setting', 'setting', 'slot']);
   assert.deepEqual(
     eventHandlers.map((h) => h.prefix).sort(),
     [
@@ -72,7 +83,11 @@ test('init registers header slot, panel, command and setting', () => {
 
   // Host rejects a sequence here (SettingSpec.keywords is a string).
   const settings = contributions.filter(([k]) => k === 'setting').map(([, s]) => s);
-  assert.deepEqual(settings.map((s) => s.id), ['show-titlebar', 'show-subagent-steps']);
+  assert.deepEqual(settings.map((s) => s.id), [
+    'show-titlebar',
+    'show-subagent-steps',
+    'reset-counters',
+  ]);
   for (const spec of settings) {
     assert.equal(typeof spec.keywords, 'string', spec.id + ': keywords must be a string');
   }
@@ -123,17 +138,35 @@ test('init registers header slot, panel, command and setting', () => {
 
   const trees = [idleTree, liveTree, endedTree];
   for (const tree of trees) {
-    // title, headline, key/value rows, By model, Finished steps, History.
-    assert.equal(tree.children.length, 6, 'panel section count is fixed');
-    assert.equal(tree.children[2].children.length, 10, 'the same nine rows plus their legend in every state');
+    // title, headline, key/value rows, By model, Busiest sessions,
+    // Finished steps, History.
+    assert.equal(tree.children.length, 7, 'panel section count is fixed');
+    assert.equal(tree.children[2].children.length, 11, 'the same ten rows plus their legend in every state');
     assert.ok(texts(tree.children[tree.children.length - 1])[0].startsWith('History'),
       'History is the bottom section, so its sparkline cannot move anything');
   }
   assert.equal(new Set(trees.map((t) => t.children.length)).size, 1);
   assert.equal(sectionRows(endedTree, 'By model').length, 3, 'By model always shows its slots');
+  assert.equal(sectionRows(endedTree, 'Busiest sessions').length, 3, 'the busiest list always shows its slots');
   assert.equal(sectionRows(endedTree, 'Finished steps').length, 8, 'step list always shows its slots');
   assert.equal(sectionRows(idleTree, 'Finished steps').length, 8, 'empty slots before the first step');
   assert.ok(texts(endedTree).some((t) => t.includes('claude-sonnet')), 'the step row names its model');
+
+  // Day totals are the one number the plugin keeps, so both directions of that
+  // wiring are part of the contract: seed at startup, write back per step.
+  const savedDays = services.Store.saved['daily-totals'];
+  assert.ok(savedDays, 'a finished step must reach the daily store');
+  const dates = Object.keys(savedDays);
+  assert.equal(dates.length, 1, 'one day bucket');
+  assert.equal(savedDays[dates[0]].steps, 1);
+  assert.equal(savedDays[dates[0]].tokens, 100, '90 text + 10 reasoning');
+
+  // Reset lives in Settings: the documented slash command takes no arguments.
+  const resetButton = settings[2].render(view);
+  assert.equal(resetButton.__node, 'button');
+  resetButton.props.onPress();
+  assert.deepEqual(services.Store.saved['daily-totals'], {}, 'reset clears the persisted day');
+  assert.ok(!texts(renderPanel()).some((t) => t.includes('claude-sonnet')), 'reset clears the step list');
 });
 
 // Collects every text node value in a rendered subtree.

@@ -1,10 +1,18 @@
 # :schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "tokmeter"
 name = "TokMeter"
-version = "0.1.0"
+version = "0.2.0"
 contract = "1.22"
 entry = "init.js"
-description = "Live tokens-per-second indicator for OpenCode Desktop and Terminal: header/footer pill and panel with TTFT and step history"
+description = "Live tokens-per-second indicator for OpenCode Desktop and Terminal: header/footer pill and a panel with TTFT, step history, per-model split and day totals"
 
+# Every name passed to Store.Value() must be declared here or its value is not
+# saved with the app (see docs/build/plugins/gui, "Stores").
 [[stores]]
 name = "show-titlebar"
+
+[[stores]]
+name = "show-subagent-steps"
+
+[[stores]]
+name = "daily-totals"

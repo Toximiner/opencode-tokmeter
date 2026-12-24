@@ -13,6 +13,9 @@ import {
   formatModelCells,
   formatContextCells,
   formatDelegationCells,
+  formatDailyCells,
+  formatSessionCells,
+  shortSession,
   shortModel,
 } from "./speed.mjs";
 
@@ -54,7 +57,17 @@ export default Plugin.define({
       "session.step.first-token": (event) => { tracker.onFirstToken(event); fire(true); },
       "session.text.delta": (event) => { tracker.onDelta(event); fire(false); },
       "session.reasoning.delta": (event) => { tracker.onDelta(event); fire(false); },
-      "session.step.ended": (event) => { tracker.onStepEnded(event); fire(true); },
+      "session.step.ended": (event) => {
+        // Day totals are the one number a restart should not lose, so they are
+        // written to plugin storage on every finished step. The payload is a
+        // few lines per day and the tracker caps how many days it keeps.
+        if (tracker.onStepEnded(event)) {
+          updateSettings((draft) => {
+            draft.daily = tracker.dailyTotals();
+          });
+        }
+        fire(true);
+      },
       "session.step.failed": (event) => { tracker.onStepFailed(event); fire(true); },
     };
     const seen = new Set();
@@ -73,8 +86,12 @@ export default Plugin.define({
     );
 
     const [settings, updateSettings] = context.storage.store("settings", {
-      initial: { show: true, substeps: true },
+      // `daily` lives inside the settings store rather than a store of its own:
+      // the TUI storage API is only documented for a named store per plugin,
+      // and one key is enough for a few lines per day.
+      initial: { show: true, substeps: true, daily: {} },
     });
+    tracker.seedDaily(settings.daily || {});
 
     function labelFor(sessionID) {
       if (!settings.show || !sessionID) return null;
@@ -184,6 +201,7 @@ export default Plugin.define({
       rows.push(kvLine("Context carried", formatContextCells(last)));
       rows.push(kvLine("Session average", avg === null ? "—" : Math.round(avg) + " tok/s"));
       rows.push(kvLine("Delegated", formatDelegationCells(tracker.delegation(sessionID))));
+      rows.push(kvLine("Today (all)", formatDailyCells(tracker.today())));
       rows.push(
         "  Generated = text + reasoning · reasoning is exact from the last finished step · Context = input + cache handed to the model, ! at 300k or more",
       );
@@ -203,6 +221,26 @@ export default Plugin.define({
                 (r.agents.join(",") || "—").slice(0, AGENT_WIDTH).padEnd(AGENT_WIDTH) +
                 " " +
                 formatModelCells(r)
+            : "  ·",
+        );
+      }
+
+      const busiest = tracker.topSessions(MODEL_SLOTS);
+      rows.push("");
+      rows.push("  Busiest sessions · this run");
+      rows.push("  gen · steps · share of this run");
+      for (let i = 0; i < MODEL_SLOTS; i += 1) {
+        const r = busiest[i];
+        rows.push(
+          r
+            ? "  " +
+                shortSession(r.sessionID).padEnd(8) +
+                " " +
+                (r.agent || "—").slice(0, AGENT_WIDTH).padEnd(AGENT_WIDTH) +
+                " " +
+                shortModel(r.model, 12).padEnd(12) +
+                " " +
+                formatSessionCells(r)
             : "  ·",
         );
       }
@@ -285,8 +323,25 @@ export default Plugin.define({
           palette: true,
           run: () => updateSettings((draft) => { draft.substeps = draft.substeps === false; }),
         },
+        {
+          id: "tokmeter.cli.reset",
+          title: "Reset TokMeter counters",
+          group: "TokMeter",
+          palette: true,
+          run: () => {
+            tracker.resetAll();
+            updateSettings((draft) => {
+              draft.daily = {};
+            });
+          },
+        },
       ],
-      bindings: ["tokmeter.cli.panel", "tokmeter.cli.toggle", "tokmeter.cli.substeps"],
+      bindings: [
+        "tokmeter.cli.panel",
+        "tokmeter.cli.toggle",
+        "tokmeter.cli.substeps",
+        "tokmeter.cli.reset",
+      ],
     }));
 
     return () => {
