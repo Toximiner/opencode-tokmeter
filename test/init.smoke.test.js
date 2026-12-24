@@ -125,7 +125,7 @@ test('init registers header slot, panel, command and setting', () => {
   for (const tree of trees) {
     // title, headline, key/value rows, By model, Finished steps, History.
     assert.equal(tree.children.length, 6, 'panel section count is fixed');
-    assert.equal(tree.children[2].children.length, 6, 'the same six rows in every state');
+    assert.equal(tree.children[2].children.length, 10, 'the same nine rows plus their legend in every state');
     assert.ok(texts(tree.children[tree.children.length - 1])[0].startsWith('History'),
       'History is the bottom section, so its sparkline cannot move anything');
   }

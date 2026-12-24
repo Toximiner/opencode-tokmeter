@@ -9,6 +9,8 @@ const {
   shortModel,
   formatStepCells,
   formatModelCells,
+  formatContextCells,
+  formatDelegationCells,
 } = require('../gui/speed.js');
 
 function stepStarted(sessionID = 's1', messageID = 'm1', started = 1000) {
@@ -212,6 +214,69 @@ test('history with family:true joins subagent steps in time order', () => {
   assert.equal(t.sessionAverage(null), null);
 });
 
+test('a step reports reasoning and the context the model was handed', () => {
+  const t = createTracker();
+  t.onStepStarted(agentStep('s1', 'm1', 'flash', 'local-qwen-flash', 'build'), 1000);
+  t.onFirstToken(firstToken('s1', 'm1'), 1000);
+  const entry = t.onStepEnded(
+    ended({ input: 1200, output: 300, reasoning: 200, cache: { read: 40000, write: 1000 } }, 's1', 'm1'),
+    3000,
+  );
+  assert.equal(entry.tokens, 500, 'generated = output + reasoning');
+  assert.equal(entry.reasoning, 200, 'reasoning stays visible on its own');
+  assert.equal(entry.context, 42200, 'input + cache read + cache write');
+
+  const row = t.byModel('s1')[0];
+  assert.equal(row.reasoning, 200);
+  assert.equal(row.contextMax, 42200);
+
+  // The heaviest step wins: context is about how expensive the conversation
+  // became to carry, not about the average.
+  t.onStepStarted(agentStep('s1', 'm2', 'flash', 'local-qwen-flash', 'build', 4000), 4000);
+  t.onFirstToken(firstToken('s1', 'm2'), 4000);
+  t.onStepEnded(ended({ input: 100, output: 50, reasoning: 0, cache: { read: 1000, write: 0 } }, 's1', 'm2'), 5000);
+  assert.equal(t.byModel('s1')[0].contextMax, 42200);
+  assert.equal(t.byModel('s1')[0].tokens, 550);
+});
+
+test('delegation reports only what ran in subagent sessions', () => {
+  const t = createTracker();
+  t.onStepStarted(agentStep('s1', 'm1', 'flash', 'local-qwen-flash', 'build'), 1000);
+  t.onFirstToken(firstToken('s1', 'm1'), 1000);
+  t.onStepEnded(ended({ input: 5000, output: 400, reasoning: 100, cache: { read: 30000, write: 0 } }, 's1', 'm1'), 3000);
+
+  t.onSessionCreated({ data: { sessionID: 's2', parentID: 's1', agent: 'coder' } }, 3100);
+  t.onStepStarted(agentStep('s2', 'm2', 'muse', 'local-qwen', 'coder', 3200), 3200);
+  t.onFirstToken(firstToken('s2', 'm2'), 3200);
+  t.onStepEnded(ended({ input: 10849, output: 190, reasoning: 240, cache: { read: 4096, write: 0 } }, 's2', 'm2'), 4200);
+  t.onStepStarted(agentStep('s2', 'm3', 'muse', 'local-qwen', 'coder', 4300), 4300);
+  t.onFirstToken(firstToken('s2', 'm3'), 4300);
+  t.onStepEnded(ended({ input: 1355, output: 264, reasoning: 72, cache: { read: 18432, write: 0 } }, 's2', 'm3'), 5300);
+
+  const delegated = t.delegation('s1');
+  assert.equal(delegated.sessions, 1, 'one child session ran work');
+  assert.equal(delegated.steps, 2);
+  assert.equal(delegated.tokens, 766, 'the cold start price, in generated tokens');
+  assert.equal(delegated.input, 12204, 'and in the input it needed to get oriented');
+  assert.equal(delegated.reasoning, 312);
+
+  assert.deepEqual(t.delegation(null), { sessions: 0, steps: 0, tokens: 0, reasoning: 0, input: 0, cacheRead: 0 });
+  assert.equal(t.delegation('s2').sessions, 0, 'a child has nothing delegated below it');
+  assert.equal(t.delegation('unseen-session').sessions, 0);
+});
+
+test('context and delegation cells keep a constant width', () => {
+  assert.equal(formatContextCells(null), '     0 tok  ', 'no step yet reads as no context');
+  assert.equal(formatContextCells({ context: 0 }).length, formatContextCells({ context: 4200000 }).length);
+  assert.match(formatContextCells({ context: 300000 }), /!$/, 'the flag appears at the threshold');
+  assert.match(formatContextCells({ context: 299999 }), / {2}$/, 'and is padded away below it');
+
+  const few = formatDelegationCells({ sessions: 1, steps: 2, tokens: 300, input: 4000 });
+  const many = formatDelegationCells({ sessions: 12, steps: 345, tokens: 2500000, input: 999999 });
+  assert.equal(few.length, many.length, 'the Delegated row cannot reflow');
+  assert.equal(formatDelegationCells(null), formatDelegationCells({ sessions: 0, steps: 0, tokens: 0, input: 0 }));
+});
+
 test('shortModel clips long ids without touching short ones', () => {
   assert.equal(shortModel('qwen3.8-flash-next-nvfp4'), 'qwen3.8-fla…');
   assert.equal(shortModel('muse'), 'muse');
@@ -229,14 +294,15 @@ test('row cells keep a constant width so digits line up in columns', () => {
   assert.match(empty, /^\s+—/, 'a missing rate keeps its column');
 
   const few = formatModelCells({
-    tokPerSec: 8, tokens: 12, input: 0, cacheRead: 0, steps: 1, subagentSteps: 0, sharePct: 0,
+    tokPerSec: 8, tokens: 12, reasoning: 0, input: 0, cacheRead: 0, steps: 1, subagentSteps: 0, sharePct: 0, contextMax: 0,
   });
   const many = formatModelCells({
-    tokPerSec: 1234, tokens: 2500000, input: 4164424, cacheRead: 999999,
-    steps: 123, subagentSteps: 45, sharePct: 100,
+    tokPerSec: 1234, tokens: 2500000, reasoning: 900000, input: 4164424, cacheRead: 999999,
+    steps: 123, subagentSteps: 45, sharePct: 100, contextMax: 4000000,
   });
   assert.equal(few.length, many.length);
   assert.match(many, /123\/45 st/, 'steps and subagent steps share one cell');
+  assert.match(many, /!$/, 'a model that saw a full context is flagged in the same cell');
 });
 
 test('formatTokens compacts big counts', () => {

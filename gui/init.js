@@ -6,8 +6,16 @@
 
 const plugin = require('@opencode/plugin');
 const ui = require('@opencode/ui');
-const { createTracker, formatClock, formatTokens, formatStepCells, formatModelCells, shortModel } =
-  require('./speed.js');
+const {
+  createTracker,
+  formatClock,
+  formatTokens,
+  formatStepCells,
+  formatModelCells,
+  formatContextCells,
+  formatDelegationCells,
+  shortModel,
+} = require('./speed.js');
 
 // The panel renders a fixed skeleton: these are the row slots that always
 // exist, filled with placeholders while there is no data for them yet. Without
@@ -227,9 +235,12 @@ module.exports = plugin.defineWindow((ctx) => {
         ),
       );
 
-      // Always the same six rows, in the same order, with the same labels:
-      // a live estimate is marked with '~' instead of renaming the row.
+      // Always the same nine rows, in the same order, with the same labels:
+      // a live estimate is marked with '~' instead of renaming the row, and a
+      // value that only exists once a step ends shows '—' rather than
+      // disappearing.
       const step = cur || last;
+      const delegated = tracker.delegation(props.sessionId);
       const fmtSeconds = (ms) => (ms / 1000).toFixed(2) + ' s';
       children.push(
         ui.col({ w: 'full', gap: 4 }, [
@@ -245,18 +256,27 @@ module.exports = plugin.defineWindow((ctx) => {
             cur ? fmtSeconds(cur.elapsedMs) : last ? fmtSeconds(last.durationMs) : '—',
           ),
           kvRow(
-            'Output tokens',
+            'Generated tokens',
             cur
               ? '~' + formatTokens(Math.round(cur.chars / tracker.charsPerToken))
               : last
                 ? formatTokens(last.tokens)
                 : '—',
           ),
+          // Reasoning is only known once the step ends: streamed text does not
+          // say which model part it came from.
+          kvRow('Reasoning tokens', last ? formatTokens(last.reasoning) : '—'),
           kvRow(
             'Streamed chars',
             cur ? formatTokens(cur.chars) : last ? formatTokens(last.chars) : '—',
           ),
+          kvRow('Context carried', formatContextCells(last)),
           kvRow('Session average', avg === null ? '—' : Math.round(avg) + ' tok/s'),
+          kvRow('Delegated', formatDelegationCells(delegated)),
+          ui.text(
+            'Generated = text + reasoning · reasoning is exact from the last finished step · Context = input + cache handed to the model, ! at 300k or more',
+            { size: 11, color: 'text-weak' },
+          ),
         ]),
       );
 
@@ -274,7 +294,10 @@ module.exports = plugin.defineWindow((ctx) => {
       children.push(
         ui.col({ w: 'full', gap: 4 }, [
           ui.text('By model', { size: 13, weight: 'semibold' }),
-          ui.text('tok/s · out · in/cache · steps/sub · share', { size: 11, color: 'text-weak' }),
+          ui.text('tok/s · gen · reas · in/cache · steps/sub · share · ! = heaviest context ≥300k', {
+            size: 11,
+            color: 'text-weak',
+          }),
           ui.col({ w: 'full', gap: 2 }, modelRows),
         ]),
       );

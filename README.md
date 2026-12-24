@@ -24,8 +24,9 @@ No privileged capabilities: the plugin only reads server events.
 
 Mixed-model workflows (a fast model driving the session, a stronger one in a
 subagent) need to show where the tokens actually went. `By model` answers that
-per row: token-weighted rate, generated tokens, input tokens with the cache
-reads behind them, step count, and the share of generated output.
+per row: token-weighted rate, generated tokens with the reasoning part broken
+out, input tokens with the cache reads behind them, the heaviest context that
+model was handed, step count, and the share of generated output.
 
 - **Subagents are included.** A subagent runs in its own child session; the
   plugin subscribes to `session.created`, maps children to their parent, and
@@ -71,6 +72,25 @@ carries the authoritative `tokens` at the end of a step. So:
   tokens.reasoning) / generation time`, measured from the first token.
 
 The panel labels the live number as an estimate; history values are exact.
+
+## What the extra rows mean
+
+- **Generated tokens** is text *plus* reasoning — the same quantity the rate is
+  computed from, so the headline and the total cannot disagree.
+- **Reasoning tokens** breaks out the thinking part of it. It is exact and only
+  exists once a step ends: streamed text does not say which model part it came
+  from, so this row shows `—` while a step is still running.
+- **Context carried** is `input + cache read + cache write` of the last finished
+  step — what it costs to keep this conversation, as opposed to what the model
+  produced with it. It gets a `!` at 300k or more (`CONTEXT_WARN_TOKENS`), the
+  point where starting a fresh session or handing the task to a subagent usually
+  beats feeding another turn. `By model` flags the heaviest step that model saw.
+- **Delegated** is the price of delegation: how many child sessions actually ran
+  work, how many steps they took, what they generated and what they had to be
+  *given* to get oriented. A subagent starts with an empty context, so that
+  input is a pure overhead of moving the task. On a real measured fix it was
+  `1 sess 7 st 1.7k gen 16k in` — which is why handing over a ten-line edit
+  rarely pays off, while a self-contained multi-file task does.
 
 ## Install
 
