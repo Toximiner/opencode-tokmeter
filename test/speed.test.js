@@ -2,7 +2,14 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createTracker, formatClock, formatTokens } = require('../gui/speed.js');
+const {
+  createTracker,
+  formatClock,
+  formatTokens,
+  shortModel,
+  formatStepCells,
+  formatModelCells,
+} = require('../gui/speed.js');
 
 function stepStarted(sessionID = 's1', messageID = 'm1', started = 1000) {
   return {
@@ -171,6 +178,65 @@ test('byModel totals survive the capped history window', () => {
   }
   assert.equal(t.history('s1').length, 20, 'the step list stays capped');
   assert.equal(t.byModel('s1')[0].steps, 25, 'the split covers every step');
+
+  // A row numbered by its index in the capped list would be renamed every time
+  // the window slides; `seq` is the tracker-wide step counter instead.
+  const list = t.history('s1');
+  assert.equal(list[0].seq, 6, 'the window dropped steps 1-5, so the oldest row left is still #6');
+  assert.equal(list[list.length - 1].seq, 25);
+});
+
+test('history with family:true joins subagent steps in time order', () => {
+  const t = createTracker();
+  t.onStepStarted(agentStep('s1', 'm1', 'flash', 'local-qwen-flash', 'build'), 1000);
+  t.onFirstToken(firstToken('s1', 'm1'), 1000);
+  t.onStepEnded(ended({ input: 10, output: 300, reasoning: 0, cache: { read: 0, write: 0 } }, 's1', 'm1'), 3000);
+
+  t.onSessionCreated({ data: { sessionID: 's2', parentID: 's1', agent: 'coder' } }, 3100);
+  t.onStepStarted(agentStep('s2', 'm2', 'muse', 'local-qwen', 'coder', 3200), 3200);
+  t.onFirstToken(firstToken('s2', 'm2'), 3200);
+  t.onStepEnded(ended({ input: 20, output: 100, reasoning: 0, cache: { read: 0, write: 0 } }, 's2', 'm2'), 4200);
+
+  t.onStepStarted(agentStep('s1', 'm3', 'flash', 'local-qwen-flash', 'build', 4300), 4300);
+  t.onFirstToken(firstToken('s1', 'm3'), 4300);
+  t.onStepEnded(ended({ input: 30, output: 200, reasoning: 0, cache: { read: 0, write: 0 } }, 's1', 'm3'), 6300);
+
+  assert.deepEqual(t.history('s1').map((h) => h.model), ['flash', 'flash'], 'default: own steps only');
+  const all = t.history('s1', { family: true });
+  assert.deepEqual(all.map((h) => h.model), ['flash', 'muse', 'flash'], 'the delegated step lands in the middle');
+  assert.deepEqual(all.map((h) => h.seq), [1, 2, 3], 'numbering follows the merged order');
+  assert.deepEqual(all.map((h) => h.agent), ['build', 'coder', 'build']);
+  assert.deepEqual(t.history('s2', { family: true }).map((h) => h.model), ['muse'], 'a child does not see its parent');
+  assert.equal(t.sessionAverage('s1'), 125, '500 tokens over 4 s of parent steps');
+  assert.equal(t.sessionAverage('s1', { family: true }), 120, '600 tokens over 5 s including the child');
+  assert.equal(t.sessionAverage(null), null);
+});
+
+test('shortModel clips long ids without touching short ones', () => {
+  assert.equal(shortModel('qwen3.8-flash-next-nvfp4'), 'qwen3.8-fla…');
+  assert.equal(shortModel('muse'), 'muse');
+  assert.equal(shortModel(''), '');
+  assert.equal(shortModel(undefined), '');
+  assert.equal(shortModel('1234567890', 5).length, 5, 'never exceeds the requested width');
+});
+
+test('row cells keep a constant width so digits line up in columns', () => {
+  const small = formatStepCells({ tokPerSec: 8, tokens: 12, ttftMs: 90 });
+  const big = formatStepCells({ tokPerSec: 1234, tokens: 2500000, ttftMs: 61234 });
+  const empty = formatStepCells({ tokPerSec: null, tokens: 0, ttftMs: null });
+  assert.equal(small.length, big.length, 'a step row cannot reflow when a number grows');
+  assert.equal(empty.length, small.length, 'a missing value still occupies its column');
+  assert.match(empty, /^\s+—/, 'a missing rate keeps its column');
+
+  const few = formatModelCells({
+    tokPerSec: 8, tokens: 12, input: 0, cacheRead: 0, steps: 1, subagentSteps: 0, sharePct: 0,
+  });
+  const many = formatModelCells({
+    tokPerSec: 1234, tokens: 2500000, input: 4164424, cacheRead: 999999,
+    steps: 123, subagentSteps: 45, sharePct: 100,
+  });
+  assert.equal(few.length, many.length);
+  assert.match(many, /123\/45 st/, 'steps and subagent steps share one cell');
 });
 
 test('formatTokens compacts big counts', () => {
